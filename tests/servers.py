@@ -1,0 +1,76 @@
+"""Run commands and servers like a user would."""
+
+import os
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+import httpx
+
+BIN = Path(sys.executable).parent
+UNCHAINED = str(BIN / "unchained")
+
+
+def environment(**extra: str) -> dict[str, str]:
+    return {
+        "PATH": f"{BIN}:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/"),
+        **{name: value for name, value in os.environ.items() if name.startswith("COVERAGE_")},
+        "DJANGO_SECRET_KEY": "for the tests",
+        "DJANGO_SUPERUSER_PASSWORD": "for the tests",
+        **extra,
+    }
+
+
+def run(*command: str, cwd: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command, cwd=cwd, env=environment(**extra), capture_output=True, text=True, timeout=60, check=False
+    )
+
+
+def ok(*command: str, cwd: Path, **extra: str) -> str:
+    done = run(*command, cwd=cwd, **extra)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout + done.stderr
+
+
+@contextmanager
+def serving(*command: str, cwd: Path, **extra: str) -> Iterator[httpx.Client]:
+    """The server started by `command`, where HOST and PORT are filled in."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    log = cwd / f"server-{port}.log"
+    with log.open("w") as output:
+        server = subprocess.Popen(
+            [part.replace("PORT", port) for part in command],
+            cwd=cwd,
+            env=environment(**extra),
+            stdout=output,
+            stderr=output,
+            start_new_session=True,
+        )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10) as client:
+            deadline = time.monotonic() + 40
+            while True:
+                try:
+                    client.get("/")
+                    break
+                except httpx.TransportError:
+                    assert server.poll() is None and time.monotonic() < deadline, log.read_text()
+                    time.sleep(0.1)
+            try:
+                yield client
+            except AssertionError as error:
+                error.add_note(log.read_text()[-4000:])
+                raise
+    finally:
+        # the whole group: development servers have a child that reloads
+        if server.poll() is None:
+            os.killpg(server.pid, 15)
+        server.wait(10)

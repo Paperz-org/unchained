@@ -1,93 +1,24 @@
-# Contributing to Unchained
-
-!!! quote "Community Driven"
-    We welcome contributions to Unchained! This guide will help you get started with contributing to the project.
-
-## Development Setup
-
-=== "Step 1: Clone the repository"
-    ```bash
-    git clone git@github.com:yourusername/unchained.git
-    cd unchained
-    ```
-
-=== "Step 2: Create a virtual environment"
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # On Windows: venv\Scripts\activate
-    ```
-
-=== "Step 3: Install dependencies"
-    ```bash
-    pip install -e ".[dev]"
-    ```
-
-!!! tip "Virtual Environment"
-    Always use a virtual environment to avoid conflicts with other projects or system-wide Python packages.
-
-## Running Tests
-
-Use pytest to verify that your changes don't break existing functionality:
+# Contributing
 
 ```bash
-pytest
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+uv run mypy && uv run pyright && uv run ty check src examples
 ```
 
-## Code Style
+Where things are:
 
-Unchained uses `ruff` for code formatting and linting:
+| File | Role |
+| --- | --- |
+| `injection.py` | Shows ninja one signature for a view and its dependencies, then resolves them |
+| `routing.py` | `API` and `Router`: ninja's, with injection |
+| `crud.py` | The endpoints of a model: ninja's schemas, Django's model forms |
+| `app.py`, `cli.py` | `Unchained` and the commands: nanodjango's, with the API and the lifespan |
+| `convert.py` | nanodjango's converter, with routes and the lifespan |
 
-| Command | Description |
-| ------- | ----------- |
-| `ruff format src tests` | Format code according to project style |
-| `ruff check src tests` | Check code for style and error issues |
+`tests/test_shop.py` sends the same requests to the example in one file and to its conversion. A new feature
+goes in the example, so that it is converted too. `tests/test_docs.py` runs the examples of these pages and
+checks what `curl` answers.
 
-## Contribution Workflow
-
-:material-git: **Step 1**: Create a new branch
-```bash
-git checkout -b feature/your-feature-name
-```
-
-:material-code-tags: **Step 2**: Make your changes
-```bash
-# Write your code and tests
-```
-
-:material-source-commit: **Step 3**: Commit your changes
-```bash
-git add .
-git commit -m "Add your feature or fix description"
-```
-
-:material-upload: **Step 4**: Push your changes
-```bash
-git push origin feature/your-feature-name
-```
-
-:material-source-pull: **Step 5**: Create a pull request on GitHub
-
-!!! success "Good Pull Requests"
-    - Have a clear purpose and description
-    - Include tests for new functionality
-    - Update documentation as needed
-    - Follow the code style guidelines
-    - Address one concern or feature at a time
-
-## Documentation
-
-When making documentation changes:
-
-1. Edit markdown files in the `docs/` directory
-2. Run the documentation server to preview changes:
-   ```bash
-   mkdocs serve
-   ```
-3. Visit http://127.0.0.1:8001 in your browser
-
-## Getting Help
-
-If you have questions or need help:
-
-- :octicons-issue-opened-16: Open an issue on GitHub
-- :fontawesome-brands-github: Check existing issues and discussions
+`app.py` and `convert.py` use private parts of nanodjango, which is why its minor version is pinned.

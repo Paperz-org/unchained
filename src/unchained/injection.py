@@ -1,0 +1,221 @@
+"""
+Dependency injection for ninja views.
+
+ninja learns everything about a view from its signature. `injectable` shows it one flat
+signature, made of what the view *and* its dependencies read from the request: ninja
+parses, validates and documents all of it, then the dependencies are called with it.
+"""
+
+import inspect
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
+from dataclasses import dataclass, replace
+from functools import cache, wraps
+from inspect import Parameter
+from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
+
+from asgiref.sync import sync_to_async
+from django.http import HttpRequest
+from ninja.errors import ConfigError
+
+Call = Callable[..., Any]
+View = TypeVar("View", bound=Call)
+
+#: What `unchained.testing.override` replaces.
+overrides: dict[Call, Call] = {}
+
+
+@dataclass(frozen=True)
+class Dependency:
+    call: Call
+    use_cache: bool = True
+
+
+def _missing() -> None:
+    """Stands for `Depends()`: the dependency is the annotated type itself."""
+
+
+def Depends(call: Call = _missing, *, use_cache: bool = True) -> Any:
+    """
+    Fill a parameter with the result of `call`, once per request unless `use_cache` is off.
+
+    `call` declares what it needs like a view does: the request, parameters, a body, other
+    dependencies. If it yields, what follows the `yield` runs after the view.
+    """
+    return Dependency(call, use_cache)
+
+
+class Needs(NamedTuple):
+    """What a view or a dependency asks for, by parameter name."""
+
+    injected: dict[str, Dependency]
+    requests: list[str]
+    parsed: dict[str, Parameter]
+
+
+@cache
+def _needs(call: Call) -> Needs:
+    needs = Needs({}, [], {})
+    for name, param in inspect.signature(call, eval_str=True).parameters.items():
+        kind = get_args(param.annotation)[0] if get_origin(param.annotation) is Annotated else param.annotation
+        marks = (*getattr(param.annotation, "__metadata__", ()), param.default)
+        dependency = next((mark for mark in marks if isinstance(mark, Dependency)), None)
+        if dependency:
+            needs.injected[name] = replace(dependency, call=kind) if dependency.call is _missing else dependency
+        elif name == "request" or (isinstance(kind, type) and issubclass(kind, HttpRequest)):
+            needs.requests.append(name)
+        elif param.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+            needs.parsed[name] = param.replace(kind=Parameter.KEYWORD_ONLY)
+    return needs
+
+
+def _tree(call: Call) -> Generator[Call]:
+    yield call
+    for dependency in _needs(call).injected.values():
+        yield from _tree(dependency.call)
+
+
+def _is(check: Callable[[Any], bool], call: Any) -> bool:
+    """`check`, for functions and for objects with a `__call__`."""
+    return check(call) or (not inspect.isclass(call) and check(call.__call__))
+
+
+def _is_async(call: Call) -> bool:
+    return _is(inspect.iscoroutinefunction, call) or _is(inspect.isasyncgenfunction, call)
+
+
+@asynccontextmanager
+async def _in_thread(call: Call, arguments: dict[str, Any]) -> AsyncGenerator[Any]:
+    """A sync generator as an async context, run where Django allows its ORM."""
+    context = contextmanager(call)(**arguments)
+    value = await sync_to_async(context.__enter__)()
+    try:
+        yield value
+    except BaseException as error:
+        if not await sync_to_async(context.__exit__)(type(error), error, error.__traceback__):
+            raise
+    else:
+        await sync_to_async(context.__exit__)(None, None, None)
+
+
+def as_async_context(call: Call, arguments: dict[str, Any]) -> Any:
+    return asynccontextmanager(call)(**arguments) if _is_async(call) else _in_thread(call, arguments)
+
+
+def _given(call: Call, request: HttpRequest, parsed: dict[str, Any]) -> dict[str, Any]:
+    needs = _needs(call)
+    return {name: parsed[name] for name in needs.parsed if name in parsed} | dict.fromkeys(needs.requests, request)
+
+
+@contextmanager
+def _resolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> Generator[dict[str, Any]]:
+    """The arguments of `view`; its dependencies are closed on the way out."""
+    results: dict[Call, Any] = {}
+
+    def arguments(call: Call) -> dict[str, Any]:
+        return _given(call, request, parsed) | {name: solve(need) for name, need in _needs(call).injected.items()}
+
+    def solve(need: Dependency) -> Any:
+        if need.use_cache and need.call in results:
+            return results[need.call]
+        call = overrides.get(need.call, need.call)
+        if _is_async(call):
+            raise ConfigError(
+                f"{call} is async, but {view} and its dependencies are not: override with a sync function"
+            )
+        if _is(inspect.isgeneratorfunction, call):
+            result = stack.enter_context(contextmanager(call)(**arguments(call)))
+        else:
+            result = call(**arguments(call))
+        return results.setdefault(need.call, result) if need.use_cache else result
+
+    with ExitStack() as stack:
+        yield arguments(view)
+
+
+@asynccontextmanager
+async def _aresolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> AsyncGenerator[dict[str, Any]]:
+    """`_resolved` when something is async; what is not runs in Django's sync thread."""
+    results: dict[Call, Any] = {}
+
+    async def arguments(call: Call) -> dict[str, Any]:
+        injected = _needs(call).injected
+        return _given(call, request, parsed) | {name: await solve(need) for name, need in injected.items()}
+
+    async def solve(need: Dependency) -> Any:
+        if need.use_cache and need.call in results:
+            return results[need.call]
+        call = overrides.get(need.call, need.call)
+        given = await arguments(call)
+        if _is(inspect.isgeneratorfunction, call) or _is(inspect.isasyncgenfunction, call):
+            result = await stack.enter_async_context(as_async_context(call, given))
+        else:
+            result = await _acall(call, given)
+        return results.setdefault(need.call, result) if need.use_cache else result
+
+    async with AsyncExitStack() as stack:
+        yield await arguments(view)
+
+
+def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
+    result: Awaitable[Any] = (call if _is_async(call) else sync_to_async(call))(**arguments)
+    return result
+
+
+def injectable(view: Call) -> Call:
+    """The view as ninja calls it: `view(request, **everything parsed from the request)`."""
+    if hasattr(view, "_injected"):
+        return view
+
+    parsed: dict[str, Parameter] = {}
+    for call in _tree(view):
+        for name, param in _needs(call).parsed.items():
+            if parsed.setdefault(name, param) != param:
+                raise ConfigError(
+                    f"{view}: the parameter {name!r} is declared in two different ways, `{parsed[name]}` and `{param}`"
+                )
+
+    # ninja looks at the kind of function it gets
+    wrapper: Call
+    if inspect.isasyncgenfunction(view):
+
+        async def astream(request: HttpRequest, **values: Any) -> AsyncGenerator[Any]:
+            async with _aresolved(view, request, values) as arguments, aclosing(view(**arguments)) as items:
+                async for item in items:
+                    yield item
+
+        wrapper = astream
+    elif inspect.isgeneratorfunction(view):
+        if any(map(_is_async, _tree(view))):
+            raise ConfigError(f"{view}: a view that yields has to be async to use async dependencies")
+
+        def stream(request: HttpRequest, **values: Any) -> Generator[Any]:
+            with _resolved(view, request, values) as arguments:
+                yield from view(**arguments)
+
+        wrapper = stream
+    elif any(map(_is_async, _tree(view))):
+
+        async def aanswer(request: HttpRequest, **values: Any) -> Any:
+            async with _aresolved(view, request, values) as arguments:
+                return await _acall(view, arguments)
+            raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
+
+        wrapper = aanswer
+    else:
+
+        def answer(request: HttpRequest, **values: Any) -> Any:
+            with _resolved(view, request, values) as arguments:
+                return view(**arguments)
+            raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
+
+        wrapper = answer
+    wraps(view)(wrapper)
+
+    request = Parameter("request", Parameter.POSITIONAL_OR_KEYWORD)
+    returned = inspect.signature(view, eval_str=True).return_annotation
+    vars(wrapper).update(
+        _injected=True,
+        __signature__=inspect.Signature([request, *parsed.values()], return_annotation=returned),
+    )
+    return wrapper

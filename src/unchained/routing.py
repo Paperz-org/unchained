@@ -1,0 +1,157 @@
+"""ninja's API and Router, with injection and FastAPI's conventions."""
+
+import inspect
+import re
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, TypedDict, Unpack
+
+import ninja
+from django.db.models import Model, QuerySet
+from django.http.response import HttpResponseBase
+from django.utils.text import slugify
+from ninja.constants import NOT_SET, NOT_SET_TYPE
+from ninja.throttling import BaseThrottle
+
+from .injection import Call, View, injectable
+
+
+class Options(TypedDict, total=False):
+    """What a route accepts: ninja's options, and `status_code`."""
+
+    response: Any
+    status_code: int
+    auth: Any
+    throttle: BaseThrottle | list[BaseThrottle] | NOT_SET_TYPE
+    tags: list[str] | None
+    summary: str | None
+    description: str | None
+    operation_id: str | None
+    deprecated: bool | None
+    by_alias: bool | None
+    exclude_unset: bool | None
+    exclude_defaults: bool | None
+    exclude_none: bool | None
+    url_name: str | None
+    include_in_schema: bool
+    openapi_extra: dict[str, Any] | None
+
+
+def _returned(view: Call) -> Any:
+    """The return annotation, when it describes a response."""
+    returned = inspect.signature(view, eval_str=True).return_annotation
+    is_response = isinstance(returned, type) and issubclass(returned, HttpResponseBase)
+    return NOT_SET if is_response or returned in (inspect.Signature.empty, Any) else returned
+
+
+class Routes:
+    """`@app.get(...)` and friends, the same on an app, an API and a router."""
+
+    @property
+    def _target(self) -> "API | Router":
+        raise NotImplementedError
+
+    def _route(self, method: str, path: str, options: Options) -> Callable[[View], View]:
+        def register(view: View) -> View:
+            kept: dict[str, Any] = {**options}
+            if status_code := kept.pop("status_code", None):
+                response = kept.get("response", _returned(view))
+                kept["response"] = {status_code: Any if response is NOT_SET else response}
+            self._target.api_operation([method], path, **kept)(view)
+            return view
+
+        return register
+
+    def get(self, path: str, **options: Unpack[Options]) -> Callable[[View], View]:
+        return self._route("GET", path, options)
+
+    def post(self, path: str, **options: Unpack[Options]) -> Callable[[View], View]:
+        return self._route("POST", path, options)
+
+    def put(self, path: str, **options: Unpack[Options]) -> Callable[[View], View]:
+        return self._route("PUT", path, options)
+
+    def patch(self, path: str, **options: Unpack[Options]) -> Callable[[View], View]:
+        return self._route("PATCH", path, options)
+
+    def delete(self, path: str, **options: Unpack[Options]) -> Callable[[View], View]:
+        return self._route("DELETE", path, options)
+
+    def include_router(self, router: ninja.Router | str, prefix: str = "", **options: Any) -> None:
+        """Add a router, given as an object or as a path such as `"shop.api.router"`."""
+        self._target.add_router(prefix, router, **options)
+
+    def crud(
+        self,
+        model: type[Model],
+        path: str | None = None,
+        *,
+        operations: str = "CRUD",
+        exclude: Iterable[str] = (),
+        queryset: QuerySet[Any] | Callable[..., QuerySet[Any]] | None = None,
+        create_schema: type[ninja.Schema] | None = None,
+        read_schema: type[ninja.Schema] | None = None,
+        update_schema: type[ninja.Schema] | None = None,
+        auth: Any = NOT_SET,
+        tags: Sequence[str] | None = None,
+    ) -> None:
+        """
+        Add the endpoints to create, read, update and delete a model.
+
+        `exclude` hides fields everywhere. `queryset` limits what can be reached; given as a
+        dependency, it can do so per request (`def mine(user: Me): return user.posts.all()`).
+        """
+        from .crud import crud_router
+
+        path = path or f"/{slugify(str(model._meta.verbose_name_plural))}"
+        router = crud_router(
+            model,
+            name="_".join(re.findall(r"\w+", path)) or str(model._meta.model_name),
+            operations=operations,
+            exclude=exclude,
+            queryset=queryset,
+            create_schema=create_schema,
+            read_schema=read_schema,
+            update_schema=update_schema,
+        )
+        labels = [str(model._meta.verbose_name)] if tags is None else [*tags]
+        self._target.add_router(path, router, auth=auth, tags=labels)
+
+
+class Router(Routes, ninja.Router):
+    """ninja's router. Every route goes through `add_api_operation`, however it is declared."""
+
+    @property
+    def _target(self) -> "Router":
+        return self
+
+    def add_api_operation(self, path: str, methods: list[str], view_func: Call, **options: Any) -> None:
+        if options.get("response", NOT_SET) is NOT_SET:
+            options["response"] = _returned(view_func)
+        super().add_api_operation(path, methods, injectable(view_func), **options)
+
+
+class API(Routes, ninja.NinjaAPI):
+    """ninja's API: `API(title=..., version=..., auth=...)`."""
+
+    def __init__(self, **options: Any) -> None:
+        options.setdefault("default_router", Router())
+        super().__init__(**options)
+
+    @property
+    def _target(self) -> "API":
+        return self
+
+
+def paginate(view_or_class: Any = None, **options: Any) -> Any:
+    """ninja's `@paginate`, for a view with dependencies. Goes under `@app.get(...)`."""
+    # imported late: ninja fixes the page sizes when this module is imported
+    from ninja.pagination import paginate as ninja_paginate
+
+    if inspect.isfunction(view_or_class):
+        return ninja_paginate(injectable(view_or_class))
+
+    def decorate(view: Call) -> Any:
+        given = () if view_or_class is None else (view_or_class,)
+        return ninja_paginate(*given, **options)(injectable(view))
+
+    return decorate

@@ -1,64 +1,70 @@
-# Unchained Documentation
+# Unchained
 
-!!! tip "Modern API Framework"
-    Unchained is a lightweight wrapper around [Django](https://www.djangoproject.com/) that simplifies API development using [Django Ninja](https://django-ninja.dev/).
+[![PyPI version](https://badge.fury.io/py/unchained.svg)](https://badge.fury.io/py/unchained)
 
-## Core Features
+Django's engine with FastAPI's interface. Start with one file, keep the ORM, the admin, the migrations and
+the apps, and turn it into a regular Django project the day you want one.
 
-- :material-bolt: **Dependency Injection**: Using Python type annotations
-- :material-database: **Automatic CRUD Operations**: Generate API endpoints for your models
+Unchained is thin: [django-ninja](https://django-ninja.dev) runs the API,
+[nanodjango](https://nanodjango.dev) runs Django from one file. Unchained joins them and adds what they
+don't have: dependency injection, CRUD endpoints, a lifespan, and a conversion that keeps all of it.
 
-## Quick Example
+## Start
 
-=== "Basic Usage"
+```bash
+pip install unchained
+```
 
-    ```python
-    from typing import Annotated
-    
-    from models import User
-    from unchained import Depends, Unchained
-    
-    app = Unchained()
-    
-    
-    def other_dependency() -> str:
-        return "world"
-    
-    
-    def dependency(other_dependency: Annotated[str, Depends(other_dependency)]) -> str:
-        return other_dependency
-    
-    
-    @app.get("/hello/{a}")
-    def hello(request, a: str, b: Annotated[str, Depends(dependency)]):
-        return {"message": f"Hello {a} {b} !"}
-    
-    
-    app.crud(User)
-    ```
+```python title="main.py"
+from typing import Annotated
 
-=== "With CRUD Operations"
+from django.db import models
 
-    ```python
-    from django.db import models
-    from unchained import Unchained
-    from unchained.models.base import BaseModel
-    
-    class User(BaseModel):
-        name = models.CharField(max_length=255)
-        email = models.EmailField(unique=True)
-    
-    app = Unchained()
-    app.crud(User)  # Automatically generates CRUD endpoints
-    ```
+from unchained import Depends, Header, Unchained
 
-## Documentation Sections
+app = Unchained(ADMIN_URL="admin/")
 
-- [:material-power-plug: Dependency Injection](dependency-injection/intro.md)
-- [:material-database: CRUD Operations](crud/customizing.md)
-- [:material-cog: Advanced Topics](advanced/custom-responses.md)
 
-## Official Documentation
+@app.admin
+class Todo(models.Model):
+    title = models.CharField(max_length=100)
+    done = models.BooleanField(default=False)
 
-- [:fontawesome-brands-python: Django Documentation](https://docs.djangoproject.com/en/stable/)
-- [:material-api: Django Ninja Documentation](https://django-ninja.dev/) 
+
+app.crud(Todo)
+
+
+def current_user(x_user: Header[str] = "nobody") -> str:
+    return x_user
+
+
+@app.get("/hello")
+def hello(user: Annotated[str, Depends(current_user)], excited: bool = False) -> str:
+    return f"hello {user}{'!' if excited else ''}"
+```
+
+```bash
+unchained run
+```
+
+This creates the database, asks for an admin account and serves the API (`/api/`), its documentation
+(`/api/docs`) and the admin (`/admin/`), reloading as you edit.
+
+```console
+$ curl "localhost:8000/api/hello?excited=true" -H "X-User: ann"
+"hello ann!"
+$ curl localhost:8000/api/todos/ --json '{"title": "read the docs"}'
+{"id": 1, "title": "read the docs", "done": false}
+$ curl -X PATCH localhost:8000/api/todos/1 --json '{"done": true}'
+{"id": 1, "title": "read the docs", "done": true}
+$ curl "localhost:8000/api/todos/?done=true"
+{"items": [{"id": 1, "title": "read the docs", "done": true}], "count": 1}
+```
+
+## Next
+
+- [Dependency injection](injection.md)
+- [CRUD](crud.md)
+- [From one file to a project](project.md): Django apps, conversion, deployment
+- [Testing](testing.md)
+- [A larger example](https://github.com/Paperz-org/unchained/tree/main/examples/shop), with everything above
