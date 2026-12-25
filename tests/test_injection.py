@@ -13,6 +13,7 @@ from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 
 from unchained import API, BaseState, Depends, Field, Header, Query, QueryParams, Request, Router, Schema, paginate
+from unchained.dependencies import BaseCustom
 from unchained.injection import injectable
 from unchained.testing import TestAsyncClient, TestClient, override
 
@@ -407,9 +408,11 @@ def test_override_with_the_right_kind() -> None:
 def test_the_former_import_paths() -> None:
     from unchained import dependencies
     from unchained.dependencies import header, query_params
+    from unchained.dependencies.custom import BaseCustom as custom
 
     assert dependencies.Header is header.Header is Header
     assert dependencies.QueryParams is query_params.QueryParams is QueryParams
+    assert custom is BaseCustom
 
 
 def test_headers() -> None:
@@ -464,3 +467,86 @@ def test_paginate(decorator: Any) -> None:
         return [user, q, "third"]
 
     assert get(decorator(view), "/?limit=2&q=x").json() == {"items": ["user:anonymous", "x"], "count": 3}
+
+
+# markers of one's own
+
+
+class Session(BaseCustom):
+    source = "session"
+
+    def __init__(self, name: str | None = None, *, required: bool = True, use_cache: bool = True) -> None:
+        super().__init__(use_cache=use_cache)
+        self.param_name = name
+        self.required = required
+
+    def __call__(self, request: Request) -> Any:
+        session = {"cart": ["1", "2"], "who": "ann"}
+        return self.build(session[self.param_name]) if self.param_name in session else self.missing()
+
+
+Cart = Annotated[list[int], Session()]
+
+
+def test_a_marker_knows_the_parameter_it_is_on() -> None:
+    def total(cart: Cart) -> int:
+        return sum(cart)
+
+    def view(
+        cart: Cart,
+        name: Annotated[str | None, Session("who")],
+        total: Annotated[int, Depends(total)],
+        size: Annotated[int, Session()] = 3,
+        gone: Annotated[int | None, Session(required=False)] = None,
+    ) -> list[Any]:
+        return [cart, name, total, size, gone]
+
+    assert get(view).json() == [[1, 2], "ann", 3, 3, None]
+
+
+def test_an_async_marker() -> None:
+    class Later(BaseCustom):
+        async def __call__(self) -> Any:
+            return self.build("5")
+
+    def view(five: Annotated[int, Later()]) -> int:
+        return five
+
+    assert get(view).json() == 5
+
+
+@pytest.mark.parametrize(("name", "kind"), [("who", "int_parsing"), ("nothing", "missing")])
+def test_what_a_marker_refuses(name: str, kind: str) -> None:
+    def view(value: Annotated[int, Session(name)]) -> int:
+        return value
+
+    answer = get(view)
+    assert answer.status_code == 422
+    [error] = answer.json()["detail"]
+    assert (error["type"], error["loc"]) == (kind, ["session", name])
+
+
+def test_the_default_of_a_header_and_of_a_query_parameter() -> None:
+    def view(
+        x_one: Annotated[int, Header(default=1)],
+        two: Annotated[int, QueryParams(default=2)],
+        three: Annotated[int | None, QueryParams(default=None)],
+    ) -> list[int | None]:
+        return [x_one, two, three]
+
+    assert get(view).json() == [1, 2, None]
+    assert get(view, "/?two=5&three=6", headers={"X-One": "4"}).json() == [4, 5, 6]
+
+
+def test_the_body_as_json() -> None:
+    api = API()
+
+    @api.post("/")
+    def view(request: Request) -> Any:
+        return request.json()
+
+    client = TestClient(api)
+    assert client.post("/", json={"a": [1]}).json() == {"a": [1]}
+    broken: Any = "{"
+    refused = client.post("/", data=broken)
+    assert (refused.status_code, refused.json()["detail"][0]["type"]) == (422, "json_invalid")

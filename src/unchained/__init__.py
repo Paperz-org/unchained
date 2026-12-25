@@ -6,7 +6,7 @@ from ._settings import lent
 
 with lent():
     from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
-    from ninja.errors import HttpError
+    from ninja.errors import HttpError, ValidationError
 
     from .context import BaseState
     from .injection import Depends
@@ -51,5 +51,6 @@ __all__ = [
     "Unchained",
     "UnchainedSettings",
     "UploadedFile",
+    "ValidationError",
     "paginate",
 ]

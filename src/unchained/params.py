@@ -10,14 +10,20 @@ else:
     from ninja import Body, Cookie, File, Form, Path, Query
 
 
-def Header(name: str | None = None, *, required: bool = True, **options: Any) -> Any:
-    """A header, called like the parameter unless `name` is given. None if missing and not `required`."""
-    return functions.Header(... if required else None, alias=name, **options)
+def _default(required: bool, default: Any) -> Any:
+    return default if required or default is not ... else None
 
 
-def QueryParams(name: str | None = None, *, required: bool = True, **options: Any) -> Any:
+def Header(name: str | None = None, *, required: bool = True, default: Any = ..., **options: Any) -> Any:
+    """A header, called like the parameter unless `name` is given.
+
+    When it is missing: the `default`, or None if it is not `required`."""
+    return functions.Header(_default(required, default), alias=name, **options)
+
+
+def QueryParams(name: str | None = None, *, required: bool = True, default: Any = ..., **options: Any) -> Any:
     """A query parameter, or all of them when the type is a schema."""
-    return functions.Query(... if required else None, alias=name, **options)
+    return functions.Query(_default(required, default), alias=name, **options)
 
 
 __all__ = ["Body", "Cookie", "File", "Form", "Header", "Path", "Query", "QueryParams"]

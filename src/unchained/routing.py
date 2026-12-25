@@ -3,6 +3,7 @@
 import inspect
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import fields, is_dataclass
 from typing import Any, TypedDict, Unpack
 
 import ninja
@@ -10,6 +11,8 @@ from django.db.models import Model, QuerySet
 from django.http.response import HttpResponseBase
 from django.utils.text import slugify
 from ninja.constants import NOT_SET, NOT_SET_TYPE
+from ninja.renderers import JSONRenderer
+from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
 from .docs import UnchainedSwagger
@@ -133,12 +136,26 @@ class Router(Routes, ninja.Router):
         super().add_api_operation(path, methods, injectable(view_func), **options)
 
 
+class Encoder(NinjaJSONEncoder):
+    """ninja's, and dataclasses."""
+
+    def default(self, o: Any) -> Any:
+        if is_dataclass(o) and not isinstance(o, type):
+            return {field.name: getattr(o, field.name) for field in fields(o)}
+        return super().default(o)
+
+
+class Renderer(JSONRenderer):
+    encoder_class = Encoder
+
+
 class API(Routes, ninja.NinjaAPI):
     """ninja's API: `API(title=..., version=..., auth=...)`."""
 
     def __init__(self, **options: Any) -> None:
         options.setdefault("default_router", Router())
         options.setdefault("docs", UnchainedSwagger())
+        options.setdefault("renderer", Renderer())
         super().__init__(**options)
 
     @property

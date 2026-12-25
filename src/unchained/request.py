@@ -1,17 +1,28 @@
 """The request, as views and dependencies get it."""
 
+import json
 from functools import cache
 from typing import Any
 
 from django.http import HttpRequest, QueryDict
+from ninja.errors import ValidationError
 
 
 class Request(HttpRequest):
-    """Django's request, with a name for what is after the `?`."""
+    """Django's request, with FastAPI's names for what is after the `?` and for the body."""
 
     def query_params(self) -> QueryDict:
         """The query parameters, whatever the method: Django calls them `GET`."""
         return self.GET
+
+    def json(self) -> Any:
+        """The body, parsed as JSON. A `Body()` parameter also validates and documents it."""
+        try:
+            return json.loads(self.body)
+        except ValueError as error:
+            raise ValidationError(
+                [{"type": "json_invalid", "loc": ["body"], "msg": f"Invalid JSON: {error}"}]
+            ) from error
 
 
 @cache

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pytest
@@ -95,3 +96,25 @@ def test_every_method_on_apis_and_routers() -> None:
     for path in ("/it", "/router/it", "/router/nested/it"):
         for method in ("get", "post", "put", "patch", "delete"):
             assert getattr(client, method)(path).json() == "x"
+
+
+def test_dataclasses_are_answers() -> None:
+    @dataclass
+    class Point:
+        x: int
+        next: "Point | None" = None
+
+    api = API()
+
+    @api.get("/")
+    def view():  # type: ignore[no-untyped-def]
+        return {"points": [Point(1, Point(2))]}
+
+    assert TestClient(api).get("/").json() == {"points": [{"x": 1, "next": {"x": 2, "next": None}}]}
+
+
+def test_the_errors_and_responses_modules() -> None:
+    from unchained import HttpError, ValidationError, errors, responses
+
+    assert (errors.HTTPError, errors.ValidationError) == (HttpError, ValidationError)
+    assert responses.HTTPResponse is HttpResponse

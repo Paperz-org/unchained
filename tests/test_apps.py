@@ -56,13 +56,13 @@ TWO = """
     """
 
 
-def test_the_suite_from_before_the_rewrite() -> None:
+def test_the_suites_from_before_the_rewrite() -> None:
     """An `Unchained()` for each test, in the same process."""
     folders = [f"tests/{name}" for name in ("functional", "integration", "unit")]
     done = ok(
         "python", "-m", "pytest", "-q", "-n0", "-p", "no:django", "-p", "no:cacheprovider", *folders, cwd=TESTS.parent
     )
-    assert "143 passed" in done
+    assert "230 passed, 10 xfailed" in done
 
 
 def test_each_has_its_routes_state_and_settings(tmp_path: Path) -> None:

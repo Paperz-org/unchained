@@ -18,6 +18,7 @@ from asgiref.sync import sync_to_async
 from django.http import HttpRequest
 from ninja.errors import ConfigError
 
+from .custom import BaseCustom
 from .request import as_request
 
 Call = Callable[..., Any]
@@ -65,10 +66,13 @@ def _needs(call: Call) -> Needs:
         kind = get_args(param.annotation)[0] if get_origin(param.annotation) is Annotated else param.annotation
         marks = (*getattr(param.annotation, "__metadata__", ()), param.default)
         dependency = next((mark for mark in marks if isinstance(mark, Dependency)), None)
+        custom = next((mark for mark in marks if isinstance(mark, BaseCustom)), None)
         plain = get_origin(kind) or kind  # `Unchained[State, Settings]` is an Unchained
         known = [call for base, call in automatic.items() if isinstance(plain, type) and issubclass(plain, base)]
         if dependency:
             needs.injected[name] = replace(dependency, call=kind) if dependency.call is _missing else dependency
+        elif custom:
+            needs.injected[name] = Dependency(custom.configured_for(param, kind), custom.use_cache)
         elif known:
             needs.injected[name] = Dependency(known[0])
         elif name == "request" or (isinstance(kind, type) and issubclass(kind, HttpRequest)):

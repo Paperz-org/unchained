@@ -120,4 +120,41 @@ $ curl localhost:8000/api/
 ```
 
 A plain parameter such as `q` is a query parameter, or a path parameter if the path names it. A header is
-called like its parameter (`x_token` for `X-Token`) unless you give its name.
+called like its parameter (`x_token` for `X-Token`) unless you give its name. When it is missing, `default=...`
+is used, or `None` with `required=False`; otherwise the answer is a 422. `request.json()` is the body as is.
+
+## Your own markers
+
+Subclass `BaseCustom` to read from somewhere else. It knows the name, the type and the default of the parameter:
+
+```python title="main.py"
+from typing import Annotated, Any
+
+from unchained import Request, Unchained
+from unchained.dependencies import BaseCustom
+
+app = Unchained()
+
+
+class FromCookie(BaseCustom):
+    source = "cookie"
+
+    def __call__(self, request: Request) -> Any:
+        if self.param_name in request.COOKIES:
+            return self.build(request.COOKIES[self.param_name])
+        return self.missing()
+
+
+@app.get("/")
+def view(visits: Annotated[int, FromCookie()] = 0) -> int:
+    return visits + 1
+```
+
+```console
+$ curl localhost:8000/api/ -H "Cookie: visits=4"
+5
+$ curl localhost:8000/api/
+1
+```
+
+`build` validates the value as the type of the parameter, `missing` gives the default or answers with a 422.
