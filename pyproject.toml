@@ -1,13 +1,17 @@
 [project]
 name = "unchained"
 dynamic = ["version"]
-description = "Django's engine with FastAPI's interface, from one file to a full project."
+description = "Django's engine with FastAPI's interface."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "django-jazzmin>=4",
     "django-ninja>=1.8,<2",
     # the app builds on parts of nanodjango that are not public
     "nanodjango>=0.18,<0.19",
+    "pydantic-settings>=2.8.1",
+    "typing-extensions>=4.12",
+    "uvicorn>=0.34.0",
 ]
 
 authors = [
@@ -27,7 +31,7 @@ where = ["src"]
 include = ["unchained*"]
 
 [tool.setuptools.package-data]
-unchained = ["py.typed", "*.pyi"]
+unchained = ["py.typed", "*.pyi", "templates/*.html"]
 
 [dependency-groups]
 dev = [

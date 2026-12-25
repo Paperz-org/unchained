@@ -46,7 +46,7 @@ $ curl -X DELETE localhost:8000/api/mine/1 -H "X-User: ann"
 - `exclude` hides fields from answers, input and filters.
 - `queryset` is a queryset or a dependency. Reading, updating and deleting stop at what it returns;
   creating doesn't use it.
-- `create_schema`, `read_schema` and `update_schema` replace the generated schemas.
+- `create_schema`, `read_schema`, `update_schema` and `filter_schema` replace the generated schemas.
 - Files can be read, not written: JSON has none. Add a route with `UploadedFile`.
 - `auth` and `tags` are ninja's.
 - Endpoints are open unless you set `auth`, here or on the API. A model with a password is refused until you

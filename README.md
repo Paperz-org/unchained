@@ -4,12 +4,12 @@
 
 [![PyPI version](https://badge.fury.io/py/unchained.svg)](https://badge.fury.io/py/unchained)
 
-Django's engine with FastAPI's interface. Start with one file, keep the ORM, the admin, the migrations and
-the apps, and turn it into a regular Django project the day you want one.
+Django's engine with FastAPI's interface. One file is enough to start, and you keep the ORM, the admin, the
+migrations and the apps.
 
-Unchained is thin: [django-ninja](https://django-ninja.dev) runs the API,
-[nanodjango](https://nanodjango.dev) runs Django from one file. Unchained joins them and adds what they
-don't have: dependency injection, CRUD endpoints, a lifespan, and a conversion that keeps all of it.
+Unchained brings dependency injection, CRUD endpoints, typed settings, shared state and a lifespan to Django.
+Inside, the API runs on [django-ninja](https://django-ninja.dev) and the single file on
+[nanodjango](https://nanodjango.dev).
 
 ## Start
 
@@ -24,7 +24,7 @@ from django.db import models
 
 from unchained import Depends, Header, Unchained
 
-app = Unchained(ADMIN_URL="admin/")
+app = Unchained(title="Todos")
 
 
 @app.admin
@@ -67,6 +67,8 @@ $ curl "localhost:8000/api/todos/?done=true"
 
 - [Dependency injection](https://github.com/Paperz-org/unchained/blob/main/docs/injection.md)
 - [CRUD](https://github.com/Paperz-org/unchained/blob/main/docs/crud.md)
-- [From one file to a project](https://github.com/Paperz-org/unchained/blob/main/docs/project.md): Django apps, conversion, deployment
+- [Settings, state and lifespan](https://github.com/Paperz-org/unchained/blob/main/docs/app.md)
+- [Commands](https://github.com/Paperz-org/unchained/blob/main/docs/commands.md)
+- [Django apps and deployment](https://github.com/Paperz-org/unchained/blob/main/docs/project.md)
 - [Testing](https://github.com/Paperz-org/unchained/blob/main/docs/testing.md)
 - [A larger example](https://github.com/Paperz-org/unchained/tree/main/examples/shop), with everything above

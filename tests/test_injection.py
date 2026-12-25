@@ -9,7 +9,7 @@ from django.http import HttpRequest, HttpResponse
 from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 
-from unchained import API, Depends, Header, Query, Request, Router, Schema, State, paginate
+from unchained import API, Depends, Header, Query, Request, Router, Schema, StateDependency, paginate
 from unchained.injection import injectable
 from unchained.testing import TestAsyncClient, TestClient, override
 
@@ -401,13 +401,11 @@ def test_override_with_the_right_kind() -> None:
             get(view)
 
 
-def test_state_is_what_the_server_shares() -> None:
-    def view(state: State) -> Any:
-        return state["pool"]
+def test_the_app_has_to_exist() -> None:
+    def view(state: StateDependency) -> None: ...
 
-    api = API()
-    api.get("/")(view)
-    assert TestClient(api).get("/", scope={"state": {"pool": "p"}}).json() == "p"
+    with pytest.raises(ConfigError, match="There is no app"):
+        get(view)
 
 
 @pytest.mark.parametrize("decorator", [paginate, paginate()])

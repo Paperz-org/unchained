@@ -12,6 +12,7 @@ from django.utils.text import slugify
 from ninja.constants import NOT_SET, NOT_SET_TYPE
 from ninja.throttling import BaseThrottle
 
+from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
 
 
@@ -91,6 +92,7 @@ class Routes:
         create_schema: type[ninja.Schema] | None = None,
         read_schema: type[ninja.Schema] | None = None,
         update_schema: type[ninja.Schema] | None = None,
+        filter_schema: type[ninja.FilterSchema] | None = None,
         auth: Any = NOT_SET,
         tags: Sequence[str] | None = None,
     ) -> None:
@@ -112,6 +114,7 @@ class Routes:
             create_schema=create_schema,
             read_schema=read_schema,
             update_schema=update_schema,
+            filter_schema=filter_schema,
         )
         labels = [str(model._meta.verbose_name)] if tags is None else [*tags]
         self._target.add_router(path, router, auth=auth, tags=labels)
@@ -135,6 +138,7 @@ class API(Routes, ninja.NinjaAPI):
 
     def __init__(self, **options: Any) -> None:
         options.setdefault("default_router", Router())
+        options.setdefault("docs", UnchainedSwagger())
         super().__init__(**options)
 
     @property

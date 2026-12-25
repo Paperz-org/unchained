@@ -1,4 +1,4 @@
-"""A shop in one file: `unchained run`, then `unchained convert ../shop-project` to leave."""
+"""A shop in one file: `unchained run`."""
 
 from collections.abc import AsyncGenerator, Generator
 from typing import Annotated
@@ -7,11 +7,17 @@ from django.db import models, transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 
-from unchained import API, Depends, Header, HttpError, Router, Schema, State, Unchained, paginate
+from unchained import BaseState, Depends, Header, HttpError, Router, Schema, StateDependency, Unchained, paginate
+
+
+class Shared(BaseState):
+    currency: str
+
 
 app = Unchained(
-    api=API(title="Shop", version="2.0"),
-    ADMIN_URL="admin/",
+    title="Shop",
+    version="2.0",
+    state=Shared(),
     EXTRA_APPS=["reviews"],
     MIDDLEWARE=lambda default: [*default, "reviews.middleware.powered_by"],
 )
@@ -41,8 +47,9 @@ class CustomerOut(Schema):
 
 
 @app.lifespan
-async def lifespan() -> AsyncGenerator[dict[str, str]]:
-    yield {"currency": "EUR"}
+async def lifespan() -> AsyncGenerator[None]:
+    app.state.currency = "EUR"
+    yield
 
 
 def one_transaction() -> Generator[None]:
@@ -88,10 +95,10 @@ prices = Router(tags=["prices"])
 
 
 @prices.get("/{product_id}")
-async def price(product_id: int, state: State, double: bool = False) -> dict[str, str]:
+async def price(product_id: int, state: StateDependency[Shared], double: bool = False) -> dict[str, str]:
     product = await Product.objects.aget(id=product_id)
     # twice the price, for two
-    return {"price": f"{product.price * (2 if double else 1)} {state['currency']}"}
+    return {"price": f"{product.price * (2 if double else 1)} {state.currency}"}
 
 
 app.include_router(prices, "/prices")

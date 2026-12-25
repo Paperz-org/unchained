@@ -9,13 +9,10 @@ from .injection import View
 
 _M = TypeVar("_M", bound=type[Model])
 
-class UsageError(Exception): ...
-
 class _Decorate:
     def __call__(self, view: View, /) -> View: ...
 
 class Django:
-    settings: Any
     instance_name: str
     app_name: str
     app_path: Path

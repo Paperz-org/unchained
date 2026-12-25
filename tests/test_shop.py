@@ -1,7 +1,6 @@
-"""The example, as one file and once converted: the same requests get the same answers."""
+"""The example, in development and in production."""
 
 import shutil
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -59,52 +58,20 @@ EXPECTED = [201, 201, 422, 200, 200, 401, 422, 201, 422, 200, 200, 404, 200, 200
 EXPECTED += [201, 422, 200, 200, 200, 200, 200]
 
 
-def visit_one_file(shop: Path) -> list[Any]:
-    ok(UNCHAINED, "manage", "migrate", cwd=shop)
+def check(answers: list[Any]) -> None:
+    assert [status for _, _, status, _, _ in answers] == EXPECTED, answers
+    assert answers[14][-1] == {"price": "6.00 EUR"}
+    assert answers[21][-1]["info"]["title"] == "Shop"
+
+
+def test_production(shop: Path) -> None:
+    ok(UNCHAINED, "migrations", "create", cwd=shop)
+    ok(UNCHAINED, "migrations", "apply", cwd=shop)
     with serving(UNCHAINED, "serve", "127.0.0.1:PORT", cwd=shop) as client:
-        return visit(client)
+        check(visit(client))
 
 
-def visit_converted(shop: Path, project: Path) -> list[Any]:
-    output = ok(UNCHAINED, "convert", str(project), "--name", "site_", cwd=shop)
-    assert "Not converted" not in output
-    assert not (project / "site_" / "main" / "unused.py").exists()
-    # nothing of nanodjango is left
-    assert not [path for path in project.rglob("*.py") if "nanodjango" in path.read_text()]
-
-    # like `unchained serve`; a new project is in debug mode
-    settings = project / "site_" / "settings.py"
-    settings.write_text(settings.read_text() + 'DEBUG = False\nALLOWED_HOSTS = ["*"]\n')
-    ok("python", "manage.py", "makemigrations", "--check", cwd=project)
-    ok("python", "manage.py", "migrate", cwd=project)
-    with serving("uvicorn", "site_.asgi:application", "--port", "PORT", cwd=project) as client:
-        return visit(client)
-
-
-def test_one_file_and_project_answer_the_same(shop: Path, tmp_path: Path) -> None:
-    ok(UNCHAINED, "manage", "makemigrations", "main", cwd=shop)
-    with ThreadPoolExecutor(2) as together:
-        first = together.submit(visit_one_file, shop)
-        second = together.submit(visit_converted, shop, tmp_path / "project")
-        one_file, converted = first.result(), second.result()
-
-    assert [status for _, _, status, _, _ in one_file] == EXPECTED, one_file
-    assert one_file[14][-1] == {"price": "6.00 EUR"}
-    assert one_file[21][-1]["info"]["title"] == "Shop"
-
-    def comparable(answers: list[Any]) -> list[Any]:
-        # ninja names operations after the module of the view
-        def plain(content: Any) -> Any:
-            if isinstance(content, dict):
-                return {key: plain(value) for key, value in content.items() if key != "operationId"}
-            return [plain(value) for value in content] if isinstance(content, list) else content
-
-        return [(*answer[:-1], plain(answer[-1])) for answer in answers]
-
-    assert comparable(converted) == comparable(one_file)
-
-
-def test_the_development_server(shop: Path) -> None:
+def test_development(shop: Path) -> None:
     ok("python", "-c", "import main", cwd=shop)
     with serving(UNCHAINED, "run", "127.0.0.1:PORT", cwd=shop) as client:
-        assert [status for _, _, status, _, _ in visit(client)] == EXPECTED
+        check(visit(client))

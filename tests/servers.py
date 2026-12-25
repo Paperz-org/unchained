@@ -1,5 +1,6 @@
 """Run commands and servers like a user would."""
 
+import json
 import os
 import socket
 import subprocess
@@ -8,6 +9,8 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from textwrap import dedent
+from typing import Any
 
 import httpx
 
@@ -36,6 +39,18 @@ def ok(*command: str, cwd: Path, **extra: str) -> str:
     done = run(*command, cwd=cwd, **extra)
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout + done.stderr
+
+
+def write(folder: Path, source: str, name: str = "main.py") -> Path:
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dedent(source))
+    return folder
+
+
+def probe(folder: Path, code: str, **env: str) -> Any:
+    """What `code` leaves in `result`, run next to main.py."""
+    return json.loads(ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, **env))
 
 
 @contextmanager

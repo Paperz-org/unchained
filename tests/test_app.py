@@ -1,25 +1,10 @@
 """`Unchained` itself. There is one per process: each test runs a file in its own."""
 
-import json
 from pathlib import Path
-from textwrap import dedent
-from typing import Any
 
 import pytest
 
-from tests.servers import UNCHAINED, ok, run, serving
-
-
-def write(folder: Path, source: str, name: str = "main.py") -> Path:
-    path = folder / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(dedent(source))
-    return folder
-
-
-def probe(folder: Path, code: str, **env: str) -> Any:
-    """What `code` leaves in `result`, run next to main.py."""
-    return json.loads(ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, **env))
+from tests.servers import UNCHAINED, ok, probe, run, serving, write
 
 
 def test_the_import_order_nobody_has_to_know_about(tmp_path: Path) -> None:
@@ -134,6 +119,30 @@ def test_session_authentication_with_a_renamed_cookie(tmp_path: Path) -> None:
     assert "401 ann ['mine']" in ok(UNCHAINED, "manage", "shell", "-c", "import ask", cwd=tmp_path)
 
 
+def test_options_of_the_api(tmp_path: Path) -> None:
+    write(tmp_path, 'from unchained import Unchained\napp = Unchained(title="Shop", version="2")')
+    assert probe(tmp_path, "from main import app; result = [app.api.title, app.api.version]") == ["Shop", "2"]
+
+    write(tmp_path, 'from unchained import API, Unchained\napp = Unchained(api=API(), title="Shop")')
+    assert "Give title to your API" in run("python", "-c", "import main", cwd=tmp_path).stderr
+
+
+def test_the_admin_the_theme_and_the_docs_page(tmp_path: Path) -> None:
+    write(tmp_path, "from unchained import Unchained\napp = Unchained()")
+    with serving(UNCHAINED, "run", "127.0.0.1:PORT", cwd=tmp_path) as client:
+        assert "jazzmin" in client.get("/admin/login/").text
+        page = client.get("/api/docs")
+        assert page.status_code == 200 and "theme-toggle" in page.text
+
+    plain = "INSTALLED_APPS=lambda apps: [app for app in apps if app != 'jazzmin']"
+    write(tmp_path, f"from unchained import Unchained\napp = Unchained({plain})")
+    look = """
+        from main import app
+        result = "jazzmin" in app.settings.django.INSTALLED_APPS, "django.contrib.admin" in app.settings.INSTALLED_APPS
+    """
+    assert probe(tmp_path, look) == [False, True]
+
+
 def test_production_needs_a_secret_key(tmp_path: Path) -> None:
     write(tmp_path, "from unchained import Unchained\napp = Unchained()\n")
     refused = run(UNCHAINED, "serve", cwd=tmp_path, DJANGO_SECRET_KEY="not-a-secret")
@@ -196,40 +205,6 @@ def test_run_as_a_script_and_reload(tmp_path: Path) -> None:
         assert client.get("/api/").json() == "sync"
 
 
-@pytest.mark.parametrize(
-    "files, args, expected",
-    [
-        ({}, ["run"], ["run", "main.py"]),
-        ({}, ["run", "0:80"], ["run", "main.py", "0:80"]),
-        ({}, ["run", "shop.py"], ["run", "shop.py"]),
-        ({}, ["run", "shop.py:site"], ["run", "shop.py:site"]),
-        ({}, ["manage", "migrate"], ["manage", "main.py", "migrate"]),
-        ({}, ["run", "--help"], ["run", "--help"]),
-        ({}, ["--version"], ["--version"]),
-        ({}, [], []),
-        ({"pyproject.toml": "[project]\nname = 'x'"}, ["run"], ["run", "main.py"]),
-        ({"pyproject.toml": "[tool.unchained]\napp = 'src/a.py'"}, ["run"], ["run", "src/a.py"]),
-    ],
-)
-def test_the_app_is_found(
-    files: dict[str, str], args: list[str], expected: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from unchained.cli import complete
-
-    for name, content in files.items():
-        (tmp_path / name).write_text(content)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("UNCHAINED_APP", raising=False)
-    assert complete(args) == expected
-
-
-def test_the_app_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unchained.cli import complete
-
-    monkeypatch.setenv("UNCHAINED_APP", "other.py")
-    assert complete(["run"]) == ["run", "other.py"]
-
-
 def test_pytest_with_a_single_file(tmp_path: Path) -> None:
     "as written in docs/testing.md"
     write(
@@ -262,135 +237,3 @@ def test_pytest_with_a_single_file(tmp_path: Path) -> None:
     )
     ok(UNCHAINED, "manage", "makemigrations", "main", cwd=tmp_path)
     assert "1 passed" in ok("pytest", "-q", "-p", "no:cacheprovider", cwd=tmp_path)
-
-
-# conversion
-
-
-def convert(folder: Path, **env: str) -> tuple[Path, str]:
-    output = ok(UNCHAINED, "convert", "out", "--name", "site_", cwd=folder, **env)
-    return folder / "out", output
-
-
-def test_convert_what_the_shop_does_not_have(tmp_path: Path) -> None:
-    write(tmp_path, "def shout(text: str) -> str:\n    return text.upper()\n", "tools.py")
-    write(
-        tmp_path,
-        """
-        import datetime as dt
-        import unchained
-        from unchained import Depends
-        import tools
-
-        def middleware(default):
-            return default
-
-        host = "localhost"
-        hosts = [host]
-        all_hosts = [*hosts, "example.com"]
-
-        app: unchained.Unchained = unchained.Unchained(
-            MIDDLEWARE=middleware, USE_TZ=False, ALLOWED_HOSTS=all_hosts
-        )
-
-        # who is asking
-        def name(name: str = "é") -> str:
-            return app_name(name)
-
-        def app_name(text: str) -> str:
-            return tools.shout(text)
-
-        @app.lifespan
-        def lifespan():
-            yield
-
-        @app.api.get("/é")
-        def old_style(name: str = Depends(name)) -> list[str]:
-            return [name, str(dt.date(2020, 1, 1))]
-
-        print("starting")
-
-        if __name__ == "__main__":
-            app.run()
-        """,
-    )
-    project, output = convert(tmp_path)
-    assert output.count("Not converted") == 1 and 'print("starting")' in output
-    api = (project / "site_" / "main" / "api.py").read_text()
-    assert "# who is asking\ndef name(" in api
-    assert api.index("def name(") < api.index("def app_name(") < api.index("def lifespan(")
-    settings = (project / "site_" / "settings.py").read_text()
-    assert "MIDDLEWARE = middleware(" in settings and "USE_TZ = False" in settings
-    answer = """
-        import django; django.setup()
-        from django.test import Client
-        client = Client(SERVER_NAME="localhost")
-        from site_ import asgi
-        result = client.get("/api/é").json()
-    """
-    assert probe(project, answer, DJANGO_SETTINGS_MODULE="site_.settings") == ["É", "2020-01-01"]
-
-
-def test_convert_a_file_without_an_api(tmp_path: Path) -> None:
-    write(
-        tmp_path,
-        """
-        from unchained import Unchained
-        app = Unchained()
-
-        @app.route("/")
-        def home(request):
-            return "hello"
-        """,
-    )
-    project, _ = convert(tmp_path)
-    assert not (project / "site_" / "main" / "api.py").exists()
-    ok("python", "manage.py", "check", cwd=project)
-
-    again = run(UNCHAINED, "convert", "out", "--name", "site_", cwd=tmp_path)
-    assert again.returncode and "already exists" in again.stdout + again.stderr
-
-
-def test_convert_routes_with_regular_expressions(tmp_path: Path) -> None:
-    write(
-        tmp_path,
-        """
-        from unchained import Unchained
-        app = Unchained()
-
-        @app.route("^a+$", re=True)
-        def page(request):
-            return "page"
-
-        @app.get("/")
-        def view() -> int:
-            return 1
-        """,
-    )
-    project, _ = convert(tmp_path)
-    answers = """
-        import django; django.setup()
-        from django.test import Client
-        client = Client(SERVER_NAME="localhost")
-        result = [client.get(url).content.decode() for url in ("/aaa", "/api/")]
-    """
-    assert probe(project, answers, DJANGO_SETTINGS_MODULE="site_.settings") == ["page", "1"]
-
-
-def test_convert_refuses_what_a_project_cannot_do(tmp_path: Path) -> None:
-    write(
-        tmp_path,
-        """
-        from unchained import Unchained
-        app = Unchained()
-
-        @app.get("/")
-        def view() -> str:
-            return settings()
-
-        def settings() -> str:
-            return app.settings.TIME_ZONE
-        """,
-    )
-    refused = run(UNCHAINED, "convert", "out", "--name", "site_", cwd=tmp_path)
-    assert refused.returncode and "use django.conf.settings" in refused.stdout + refused.stderr

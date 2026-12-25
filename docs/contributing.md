@@ -14,11 +14,11 @@ Where things are:
 | `injection.py` | Shows ninja one signature for a view and its dependencies, then resolves them |
 | `routing.py` | `API` and `Router`: ninja's, with injection |
 | `crud.py` | The endpoints of a model: ninja's schemas, Django's model forms |
-| `app.py`, `cli.py` | `Unchained` and the commands: nanodjango's, with the API and the lifespan |
-| `convert.py` | nanodjango's converter, with routes and the lifespan |
+| `app.py` | `Unchained`: Django in one file, with the API, the state and the lifespan |
+| `settings.py`, `context.py` | Where settings come from; the app, state and settings dependencies |
+| `cli.py` | The commands |
 
-`tests/test_shop.py` sends the same requests to the example in one file and to its conversion. A new feature
-goes in the example, so that it is converted too. `tests/test_docs.py` runs the examples of these pages and
-checks what `curl` answers.
+`tests/test_docs.py` runs the examples of these pages and checks what `curl` answers. `tests/test_shop.py` runs
+the larger example in development and in production.
 
-`app.py` and `convert.py` use private parts of nanodjango, which is why its minor version is pinned.
+`app.py` uses private parts of nanodjango, which is why its minor version is pinned.

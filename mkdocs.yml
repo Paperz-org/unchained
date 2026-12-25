@@ -81,6 +81,8 @@ nav:
   - Home: index.md
   - Dependency injection: injection.md
   - CRUD: crud.md
-  - From one file to a project: project.md
+  - Settings, state and lifespan: app.md
+  - Commands: commands.md
+  - Django apps and deployment: project.md
   - Testing: testing.md
   - Contributing: contributing.md

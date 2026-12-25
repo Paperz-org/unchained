@@ -7,10 +7,9 @@ import pytest
 from unchained.lifespan import Lifespan, LifespanFunction, Message
 
 
-def serve(function: LifespanFunction | None) -> tuple[list[str], dict[str, Any]]:
-    """What an ASGI server sees: the events it gets and the state it shares."""
+def serve(function: LifespanFunction | None) -> list[str]:
+    """What an ASGI server sees: the events it gets."""
     events: list[str] = []
-    state: dict[str, Any] = {}
 
     async def app(scope: Message, receive: Any, send: Any) -> None:
         events.append(scope["type"])
@@ -24,22 +23,18 @@ def serve(function: LifespanFunction | None) -> tuple[list[str], dict[str, Any]]
 
     async def main() -> None:
         asgi = Lifespan(app, function)
-        await asgi({"type": "lifespan", "state": state}, receive, send)
+        await asgi({"type": "lifespan"}, receive, send)
         await asgi({"type": "http"}, receive, send)
 
     asyncio.run(main())
-    return events, state
+    return events
 
 
-def sync() -> Generator[dict[str, int]]:
-    yield {"a": 1}
+def sync() -> Generator[None]:
+    yield
 
 
-async def aio() -> AsyncGenerator[dict[str, int]]:
-    yield {"a": 1}
-
-
-def nothing() -> Generator[None]:
+async def aio() -> AsyncGenerator[None]:
     yield
 
 
@@ -54,15 +49,14 @@ async def broken_stop() -> AsyncGenerator[None]:
 
 
 @pytest.mark.parametrize(
-    "function, events, state",
+    "function, events",
     [
-        (sync, ["startup.complete", "shutdown.complete"], {"a": 1}),
-        (aio, ["startup.complete", "shutdown.complete"], {"a": 1}),
-        (nothing, ["startup.complete", "shutdown.complete"], {}),
-        (None, ["startup.complete", "shutdown.complete"], {}),
-        (broken_start, ["startup.failed", "RuntimeError: no database"], {}),
-        (broken_stop, ["startup.complete", "shutdown.failed", "RuntimeError: stuck"], {}),
+        (sync, ["startup.complete", "shutdown.complete"]),
+        (aio, ["startup.complete", "shutdown.complete"]),
+        (None, ["startup.complete", "shutdown.complete"]),
+        (broken_start, ["startup.failed", "RuntimeError: no database"]),
+        (broken_stop, ["startup.complete", "shutdown.failed", "RuntimeError: stuck"]),
     ],
 )
-def test_lifespan(function: LifespanFunction | None, events: list[str], state: dict[str, int]) -> None:
-    assert serve(function) == ([*events, "http"], state)
+def test_lifespan(function: LifespanFunction | None, events: list[str]) -> None:
+    assert serve(function) == [*events, "http"]

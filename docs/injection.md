@@ -48,23 +48,17 @@ $ curl localhost:8000/api/items/3 -H "Authorization: ann"
 
 ## Clean up after the view
 
-What follows a `yield` runs after the view, also when it fails. In a dependency, that makes a transaction;
-in `app.lifespan`, it is what starts and stops with the server.
+What follows a `yield` runs after the view, also when it fails. That makes a transaction:
 
 ```python title="main.py"
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import Generator
 from typing import Annotated
 
 from django.db import transaction
 
-from unchained import Depends, State, Unchained
+from unchained import Depends, Unchained
 
 app = Unchained()
-
-
-@app.lifespan
-async def lifespan() -> AsyncGenerator[dict[str, str]]:
-    yield {"model": "loaded once"}
 
 
 def one_transaction() -> Generator[None]:
@@ -73,14 +67,16 @@ def one_transaction() -> Generator[None]:
 
 
 @app.get("/")
-def view(state: State, _: Annotated[None, Depends(one_transaction)]) -> str:
-    return state["model"]
+def view(_: Annotated[None, Depends(one_transaction)]) -> str:
+    return "saved together, or not at all"
 ```
 
 ```console
 $ curl localhost:8000/api/
-"loaded once"
+"saved together, or not at all"
 ```
 
-What the lifespan yields is what `State` gives. It needs an ASGI server, which `unchained run` and
-`unchained serve` choose by themselves.
+## Ready-made dependencies
+
+`AppDependency`, `StateDependency` and `SettingsDependency` give the app, its state and its settings. See
+[Settings, state and lifespan](app.md).

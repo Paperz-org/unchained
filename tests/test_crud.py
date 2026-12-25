@@ -3,10 +3,11 @@ from typing import Annotated, Any
 import pytest
 from django.contrib.auth.models import User
 from django.db.models import QuerySet
+from ninja import FilterLookup
 from ninja.errors import ConfigError
 
 from tests.shelf.models import Author, Book, Scan, Tag
-from unchained import API, Header, Schema
+from unchained import API, FilterSchema, Header, Schema
 from unchained.testing import TestClient
 
 pytestmark = pytest.mark.django_db
@@ -157,6 +158,16 @@ def test_own_schemas(author: Author) -> None:
     book = Book.objects.get()
     assert api.get("/books/").json()["items"] == [{"title": "One"}]
     assert api.patch(f"/books/{book.pk}", json={"title": "Two"}).json() == {"title": "Two"}
+
+
+def test_own_filters(author: Author) -> None:
+    class Filters(FilterSchema):
+        starts: Annotated[str | None, FilterLookup("title__startswith")] = None
+
+    for title in ("abc", "bcd"):
+        Book.objects.create(title=title, author=author)
+    api = client(filter_schema=Filters)
+    assert [book["title"] for book in api.get("/books/?starts=b&title=abc").json()["items"]] == ["bcd"]
 
 
 def test_auth() -> None:

@@ -1,32 +1,22 @@
 """What lives as long as the server: the ASGI lifespan protocol, which Django leaves out."""
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, MutableMapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, MutableMapping
 from traceback import format_exc
-from typing import Annotated, Any
+from typing import Any
 
-from django.http import HttpRequest
-
-from .injection import Depends, as_async_context
+from .injection import as_async_context
 
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Message, Receive, Send], Awaitable[None]]
 
-#: Starts before the `yield`, stops after it, and yields what the requests share.
-LifespanFunction = Callable[[], AsyncGenerator[Mapping[str, Any] | None] | Generator[Mapping[str, Any] | None]]
+#: Starts before the `yield`, stops after it.
+LifespanFunction = Callable[..., AsyncGenerator[None] | Generator[None]]
 
 
 def _nothing() -> Generator[None]:
     yield
-
-
-def _state(request: HttpRequest) -> Any:
-    return getattr(request, "scope")["state"]  # noqa: B009 - only there under ASGI
-
-
-#: What the lifespan function yielded.
-State = Annotated[Mapping[str, Any], Depends(_state)]
 
 
 class Lifespan:
@@ -43,9 +33,7 @@ class Lifespan:
         phase = "startup"
         await receive()
         try:
-            async with as_async_context(self.function, {}) as state:
-                if state:
-                    scope["state"].update(state)
+            async with as_async_context(self.function, {}):
                 await send({"type": "lifespan.startup.complete"})
                 phase = "shutdown"
                 await receive()

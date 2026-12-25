@@ -1,41 +1,66 @@
 """A whole Django site in one file."""
 
+import inspect
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any
+from functools import partial
+from typing import Any, Generic
 
 from django.core.exceptions import ImproperlyConfigured
 
-from ._nanodjango import Django, UsageError
+from . import context
+from ._nanodjango import Django
 from ._settings import read_again
+from .context import BaseState, SettingsT, StateT
 from .injection import View
 from .lifespan import Lifespan, LifespanFunction, Message, Receive, Send
 from .routing import API, Routes
+from .settings import load
 
 
-class Unchained(Routes, Django):
+class Unchained(Routes, Django, Generic[StateT, SettingsT]):
     """
-    nanodjango's app, with FastAPI's interface.
+    A Django site with FastAPI's interface.
 
-        app = Unchained(api=API(title="Shop"), EXTRA_APPS=["shop"], ADMIN_URL="admin/")
+        app = Unchained(title="Shop", state=MyState(), settings=MySettings(), EXTRA_APPS=["shop"])
 
-    Django settings are given in capitals. Everything nanodjango does is there: pages with
-    `@app.route`, the admin with `@app.admin`, `app.render`, templates...
+    Options in lower case are those of the API, in capitals those of Django. Besides
+    the API, there are pages with `@app.route`, the admin with `@app.admin`, `app.render`, templates...
     """
 
-    _api: API | None
+    _api: API
     _application: Any = None
     _lifespan: LifespanFunction | None = None
+    settings: SettingsT
+    state: StateT
 
-    def __init__(self, *, api: API | None = None, **settings: Any) -> None:
-        self._api = api
-        super().__init__(**settings)
+    def __init__(
+        self,
+        *,
+        api: API | None = None,
+        state: StateT | None = None,
+        settings: SettingsT | None = None,
+        lifespan: LifespanFunction | None = None,
+        **options: Any,
+    ) -> None:
+        api_options = {name: options.pop(name) for name in [*options] if not name.isupper()}
+        if api and api_options:
+            raise TypeError(f"Give {', '.join(api_options)} to your API")
+
+        shared: Any = state or BaseState()
+        loaded, django = load(settings, options)
+        own: Any = loaded
+        super().__init__(**django)
         read_again()
+
+        self._api = api or API(**api_options)
+        self.settings = own
+        self.state = shared
+        context._apps.append(self)
+        if lifespan:
+            self.lifespan(lifespan)
 
     @property
     def api(self) -> API:
-        if self._api is None:
-            self._api = API()
         return self._api
 
     @property
@@ -47,19 +72,12 @@ class Unchained(Routes, Django):
         return self.api.exception_handler(error)
 
     def lifespan(self, function: LifespanFunction) -> LifespanFunction:
-        """Run the decorated generator around the life of the server. See `State`."""
-        self._lifespan = function
+        """Run the decorated generator around the life of the server. It can ask for the app."""
+        if self._lifespan:
+            raise ValueError("There is already a lifespan")
+        self._lifespan = partial(function, self) if inspect.signature(function).parameters else function
         self.mark_async()
         return function
-
-    def convert(self, path: Path, name: str, template: str | None = None) -> None:
-        """Turn the file into a regular Django project."""
-        from .convert import Converter
-
-        if path.exists():
-            raise UsageError(f"{path} already exists")
-        path.mkdir(parents=True)
-        Converter(app=self, path=path, name=name, template=template).build()
 
     def _prepare(self, is_prod: bool = False) -> None:
         self._check_secret(is_prod)
@@ -70,7 +88,7 @@ class Unchained(Routes, Django):
         super()._pre_xsgi(is_prod)
 
     def _check_secret(self, is_prod: bool) -> None:
-        if is_prod and self.settings.SECRET_KEY == "not-a-secret":  # nanodjango's default
+        if is_prod and self.settings.django.SECRET_KEY == "not-a-secret":  # nanodjango's default
             raise ImproperlyConfigured("Set DJANGO_SECRET_KEY, or Unchained(SECRET_KEY=...), to run in production")
 
     # nanodjango sets Django up again for every request; once is enough

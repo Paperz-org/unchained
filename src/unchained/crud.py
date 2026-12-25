@@ -46,6 +46,16 @@ def _save(model: type[Model], payload: Schema, instance: Model | None = None) ->
     return saved
 
 
+def _filters(model: type[Model], fields: Iterable[Any]) -> Any:
+    names = [field.name for field in fields if not isinstance(field, NOT_FILTERABLE)]
+    options: Any = {"optional_fields": "__all__", "base_class": FilterSchema}
+    schema = model_schema(model, name=f"{model.__name__}Filter", fields=names, **options)
+    for field in schema.model_fields.values():  # a filter is off until given, whatever the model's default
+        field.default, field.default_factory = None, None
+    schema.model_rebuild(force=True)
+    return schema
+
+
 def crud_router(
     model: type[Model],
     *,
@@ -56,6 +66,7 @@ def crud_router(
     create_schema: type[Schema] | None = None,
     read_schema: type[Schema] | None = None,
     update_schema: type[Schema] | None = None,
+    filter_schema: type[FilterSchema] | None = None,
 ) -> Router:
     fields = {field.name: field for field in (*model._meta.concrete_fields, *model._meta.many_to_many)}
     hidden = {*exclude}
@@ -79,15 +90,7 @@ def crud_router(
     create = create_schema or schema("Create", editable, optional_fields=optional)
     update = update_schema or schema("Update", editable, optional_fields="__all__")
     readable = [field for field in fields.values() if field.name in read.model_fields]
-    filters = schema(
-        "Filter",
-        [field for field in readable if not isinstance(field, NOT_FILTERABLE)],
-        optional_fields="__all__",
-        base_class=FilterSchema,
-    )
-    for field in filters.model_fields.values():  # a filter is off until given, whatever the model's default
-        field.default, field.default_factory = None, None
-    filters.model_rebuild(force=True)
+    filters = filter_schema or _filters(model, readable)
     related = [field.name for field in readable if field.many_to_many]
     key = get_schema_field(model._meta.pk)[0]
     if type(None) in getattr(key, "__args__", ()):  # a new object has no key yet, a path does
