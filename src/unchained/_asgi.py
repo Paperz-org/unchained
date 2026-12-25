@@ -5,12 +5,15 @@ Django 5.2 to 6.1 go there for each step of each middleware, and to clean the da
 connections of requests that opened none. https://code.djangoproject.com/ticket/37177
 """
 
+import os
+from collections import deque
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import RLock
 from types import FunctionType, SimpleNamespace
 from typing import Any
 
-from asgiref.sync import AsyncToSync, SyncToAsync, markcoroutinefunction, sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, iscoroutinefunction, markcoroutinefunction, sync_to_async
 from django.conf import settings
 from django.core import signals
 from django.core.cache import close_caches
@@ -146,18 +149,49 @@ def _only_cleans(signal: Any, sender: Any) -> bool:
     return not async_receivers and _CLEANING.issuperset(receivers)
 
 
-def _no_thread_yet() -> bool:
-    """Whether the request has run no sync code. Its thread has its connections, and is not shared."""
+class Worker(ThreadPoolExecutor):
+    """The thread of a request, then of others: one at a time, like those of a WSGI server."""
+
+    last: Future[Any] | None = None
+    jobs = 0
+    #: the number of the job that left nothing to clean
+    cleaned = 0
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=1, thread_name_prefix="unchained")
+
+    def submit(self, function: Any, /, *args: Any, **kwargs: Any) -> Future[Any]:
+        if self.last is None:  # the request before may have left a connection, too old by now
+            super().submit(_clean)
+        self.jobs += 1
+        self.last = super().submit(function, *args, **kwargs)
+        return self.last
+
+
+def _clean() -> None:
+    reset_queries()
+    close_old_connections()
+
+
+#: Those waiting for a request. More are made when needed, and not kept.
+_workers: deque[Worker] = deque(maxlen=min(32, (os.cpu_count() or 1) + 4))
+
+
+def _worker() -> Worker | None:
+    """That of the request, unless its sync code runs elsewhere."""
     context = SyncToAsync.thread_sensitive_context.get(None)
-    return (
-        context is not None
-        and context not in SyncToAsync.context_to_thread_executor
-        and getattr(AsyncToSync.executors, "current", None) is None
-    )
+    worker = SyncToAsync.context_to_thread_executor.get(context) if context else None
+    return worker if isinstance(worker, Worker) and not getattr(AsyncToSync.executors, "current", None) else None
+
+
+def _is_clean() -> bool:
+    """Whether the thread of the request has no connection to clean, for instance because it has run nothing."""
+    worker = _worker()
+    return worker is not None and (worker.last is None or worker.cleaned == worker.jobs)
 
 
 async def _started(sender: Any, **named: Any) -> Any:
-    if _no_thread_yet() and _only_cleans(signals.request_started, sender):
+    if _is_clean() and _only_cleans(signals.request_started, sender):
         return []
     return await signals.request_started.asend(sender=sender, **named)
 
@@ -167,7 +201,7 @@ def _closing(close: Any) -> Callable[[], Awaitable[None]]:
 
     async def closed() -> None:
         if (
-            _no_thread_yet()
+            _is_clean()
             and len(response._resource_closers) <= 1  # the request; more are files
             and _only_cleans(signals.request_finished, response._handler_class)
             and not connections.all(initialized_only=True)
@@ -199,7 +233,45 @@ class Handler(ASGIHandler):
             finally:
                 base.import_string = imported
 
-    handle = _with(
+    def make_view_atomic(self, view: Any) -> Any:
+        atomic: Any = super().make_view_atomic(view)
+        worker = None if iscoroutinefunction(atomic) else _worker()
+        if worker is None:
+            return atomic
+
+        def last(request: Any, *args: Any, **values: Any) -> Any:
+            """The view, then what would be another trip once the response is sent."""
+            response = atomic(request, *args, **values)
+            modified = getattr(getattr(request, "session", None), "modified", False)
+            if not getattr(response, "streaming", True) and not hasattr(response, "render") and not modified:
+                close_old_connections()
+                worker.cleaned = worker.jobs
+            return response
+
+        return last
+
+    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
+        context = SyncToAsync.thread_sensitive_context.get()
+        workers = SyncToAsync.context_to_thread_executor
+        if context in workers:  # this request is part of another
+            await self._handle(scope, receive, send)
+            return
+        worker = workers[context] = _workers.pop() if _workers else Worker()
+        try:
+            await self._handle(scope, receive, send)
+        finally:
+            # one still at work, for a request that was cancelled, is left to asgiref
+            if worker.last is None or worker.last.done():
+                # what outlives the request gets a thread of its own
+                del workers[context]
+                worker.last = None
+                worker.jobs = worker.cleaned = 0
+                if len(_workers) == _workers.maxlen:
+                    worker.shutdown(wait=False)
+                else:
+                    _workers.append(worker)
+
+    _handle = _with(
         ASGIHandler.handle,
         sync_to_async=_closing,
         signals=SimpleNamespace(

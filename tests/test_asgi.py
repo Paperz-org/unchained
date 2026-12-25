@@ -7,6 +7,7 @@ import pytest
 from .servers import UNCHAINED, ok, probe, write
 
 MAIN = """
+    import threading
     from django.contrib import messages
     from django.http import FileResponse, HttpResponse, StreamingHttpResponse
     from django.middleware.csrf import get_token
@@ -27,6 +28,15 @@ MAIN = """
     @app.get("/orm")
     async def orm() -> int:
         return await Group.objects.acount()
+
+    @app.get("/where")
+    def where() -> None:
+        Group.objects.count()
+        where.used.append(threading.get_ident())
+
+    @app.get("/background")
+    async def background() -> None:
+        background.start()
 
     @app.get("/refused")
     async def refused(number: int) -> int:
@@ -224,6 +234,65 @@ def test_no_connection_stays_open(folder: Path) -> None:
     """
     used = [False, True, True, True, True, True, True]
     assert probe(folder, script, PYTHONWARNINGS="ignore") == [[True, opened, 0] for opened in used]
+
+
+def test_threads_serve_several_requests_one_at_a_time(folder: Path) -> None:
+    script = f"""{ASK}
+    import threading, time
+    from django.db import connection
+    from django.db.backends.signals import connection_created
+    from asgiref.sync import sync_to_async
+    opened, threads, late = [], [], []
+    connection_created.connect(lambda connection, **_: opened.append(connection), weak=False)
+
+    async def later():
+        await finished.wait()
+        late.append(await sync_to_async(threading.get_ident)())
+
+    async def all_():
+        global finished
+        finished = asyncio.Event()
+        main.where.used = threads
+        main.background.start = lambda: tasks.append(asyncio.create_task(later()))
+        await ask(handler, "/api/where", {{}})
+        await ask(handler, "/api/where", {{}})
+        kept = len(opened)
+        opened[0].close_at = time.monotonic() - 1  # too old: not used by the next one
+        await ask(handler, "/api/where", {{}})
+        renewed = len(opened)
+        same = len(set(threads))
+        threads.clear()
+        await asyncio.gather(*(ask(handler, "/api/where", {{}}) for _ in range(60)))
+        from unchained._asgi import _workers
+        await ask(handler, "/api/background", {{}})
+        finished.set()
+        await asyncio.gather(*tasks)
+        idle = {{thread.ident for worker in _workers for thread in worker._threads}}
+        return [kept, renewed, same, len(_workers) <= _workers.maxlen, late[0] not in idle]
+
+    tasks = []
+    connection.settings_dict["CONN_MAX_AGE"] = 60
+    handler = Handler()
+    result = asyncio.run(all_())
+    """
+    assert probe(folder, script, PYTHONWARNINGS="ignore") == [1, 2, 1, True, True]
+
+
+def test_a_sync_view_takes_one_trip(folder: Path) -> None:
+    script = f"""{ASK}
+    from asgiref.sync import SyncToAsync
+    trips, call = [], SyncToAsync.__call__
+
+    async def counted(self, *args, **kwargs):
+        trips.append(1)
+        return await call(self, *args, **kwargs)
+
+    handler = Handler()
+    asyncio.run(ask(handler, "/api/sync", {{}}))
+    SyncToAsync.__call__ = counted
+    result = [asyncio.run(ask(handler, "/api/sync", {{}}))[2], len(trips)]
+    """
+    assert probe(folder, script, PYTHONWARNINGS="ignore") == [200, 1]
 
 
 def test_who_listens_to_the_signals_is_called(folder: Path) -> None:

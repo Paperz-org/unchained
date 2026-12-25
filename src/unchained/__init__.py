@@ -8,12 +8,15 @@ with lent():
     from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
     from ninja.errors import HttpError, ValidationError
 
+    from ._reading import read_directly
     from .context import BaseState
     from .injection import Depends
     from .params import Body, Cookie, File, Form, Header, Path, Query, QueryParams
     from .request import Request
     from .routing import API, Router, paginate
     from .settings import UnchainedSettings
+
+read_directly()
 
 if TYPE_CHECKING:
     from .app import Unchained
