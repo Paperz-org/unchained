@@ -54,8 +54,8 @@ def probe(folder: Path, code: str, **env: str) -> Any:
     return json.loads(ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, **env))
 
 
-# a range for each pytest-xdist worker, below the ports the system hands out: no two tests get the same
-_ports = count(20_000 + 1_000 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw")))
+# a range for each process, below the ports the system hands out: tests that run at once do not share any
+_ports = count(10_000 + 100 * (os.getpid() % 220))
 
 
 def free_port() -> int:
