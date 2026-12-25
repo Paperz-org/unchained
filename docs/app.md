@@ -39,8 +39,9 @@ $ curl localhost:8000/api/settings
 - Django's own settings are on `settings.django`. They can also be given in the code, which wins:
   `Unchained(TIME_ZONE="UTC")`. A function changes the default:
   `Unchained(MIDDLEWARE=lambda default: [*default, "shop.middleware.log"])`.
-- With an async server, middleware based on Django's `MiddlewareMixin` run together in one thread, as they will in
-  Django 6.2, instead of going to a thread for each step. `async_capable = True` on a class of yours keeps it out.
+- With an async server, the default middleware need no thread, unless there is something to wait for: a session to
+  save, a form to check. A sync middleware you add takes one, and then all of them cross to it together. Async
+  middleware, such as django-cors-headers, keep it free.
 
 Settings can live in a module, named by `UNCHAINED_SETTINGS_MODULE` in the environment or in `.env`:
 

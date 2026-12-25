@@ -106,10 +106,10 @@ class Unchained(API, Django, Generic[StateT, SettingsT]):
 
     async def asgi(self, scope: Message, receive: Receive, send: Send, is_prod: bool = True) -> None:
         if self._application is None:
-            from django.core.asgi import get_asgi_application
-
             self._pre_xsgi(is_prod)
-            self._application = Lifespan(self._handler(get_asgi_application()), self._lifespan)
+            from ._asgi import Handler  # needs Django to be set up
+
+            self._application = Lifespan(self._handler(Handler()), self._lifespan)
         await self._application(scope, receive, send)
 
     def wsgi(self, environ: dict[str, Any], start_response: Any, is_prod: bool = True) -> Any:

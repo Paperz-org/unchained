@@ -17,8 +17,6 @@ from django.core.exceptions import ImproperlyConfigured
 from nanodjango import app as internals
 from nanodjango import app_meta
 
-from ._middleware import cross_in_one_trip
-
 _lock = RLock()
 _missing = object()
 
@@ -86,7 +84,6 @@ class Django(nanodjango.Django):
         if config.models:
             # without it, Django gives no permissions to the models
             config.models_module = sys.modules[self.app_name]
-        cross_in_one_trip()
 
     def mark_async(self):
         # not on the class, which the other apps share

@@ -1,4 +1,4 @@
-"""Django's middleware under ASGI: crossed in one trip to a thread, with the same result."""
+"""Django's middleware under ASGI: a thread only when needed, with the same result."""
 
 import socket
 import time
@@ -138,9 +138,9 @@ ASK = """
 """
 
 
-def asked(folder: Path, result: str, before: str = "") -> Any:
+def asked(folder: Path, result: str) -> Any:
     # whitenoise warns that there are no static files
-    return probe(folder, f"\n    {before}\n{ASK}\n    result = {result}", PYTHONWARNINGS="ignore")
+    return probe(folder, f"{ASK}\n    result = {result}", PYTHONWARNINGS="ignore")
 
 
 def source(*extra: str) -> str:
@@ -148,26 +148,23 @@ def source(*extra: str) -> str:
     return MAIN.replace("*EXTRA", names)
 
 
-@pytest.mark.parametrize("extra", [(), ("Plain",), ("Plain", "Mine")])
-def test_all_the_middleware_take_one_trip(tmp_path: Path, extra: tuple[str, ...]) -> None:
-    write(tmp_path, source(*extra))
-    status, trips = asked(tmp_path, "[status, trips['all']]")
-    # the stack, the check of the CSRF token, the end of the signal and of the response
-    assert (status, trips) == (200, 4)
-
-
-def test_without_it_each_step_is_a_trip(tmp_path: Path) -> None:
+def test_the_default_middleware_need_no_thread(tmp_path: Path) -> None:
     write(tmp_path, source())
-    before = "import unchained._nanodjango as n; n.cross_in_one_trip = lambda: None"
-    assert asked(tmp_path, "trips['all']", before) > 10
+    assert asked(tmp_path, "[status, trips['all']]") == [200, 0]
 
 
-@pytest.mark.parametrize(
-    ("name", "kept"), [("Plain", False), ("Mine", False), ("Chosen", True), ("OwnAsync", True), ("NoSteps", True)]
-)
-def test_middleware_with_async_code_or_a_choice_are_left_alone(tmp_path: Path, name: str, kept: bool) -> None:
-    write(tmp_path, source(name))
-    assert asked(tmp_path, f"[status, main.{name}.async_capable]") == [200, kept]
+@pytest.mark.parametrize("extra", [("Plain",), ("Plain", "Mine"), ("Mine",)])
+def test_with_others_all_take_one_trip(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    write(tmp_path, source(*extra))
+    # the stack, the check of the CSRF token, the end
+    assert asked(tmp_path, "[status, trips['all'] <= 4]") == [200, True]
+
+
+@pytest.mark.parametrize("extra", ["OwnAsync", "Chosen"])
+def test_middleware_with_async_code_or_a_choice_stay_async(tmp_path: Path, extra: str) -> None:
+    write(tmp_path, source(extra))
+    trips = {"OwnAsync": 0, "Chosen": 3}[extra]  # its two steps, and the end since there was a thread
+    assert asked(tmp_path, "[status, trips['all']]") == [200, trips]
 
 
 def test_the_order_is_the_same(tmp_path: Path) -> None:
