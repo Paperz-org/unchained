@@ -5,11 +5,13 @@ Django has one set of settings, models and admin per process: the first app sets
 next ones share it. Each has its own urls. nanodjango has no types: see the stub.
 """
 
+import sys
 from contextlib import contextmanager
 from threading import RLock
 from types import ModuleType
 
 import nanodjango
+from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from nanodjango import app as internals
@@ -67,6 +69,10 @@ class Django(nanodjango.Django):
             # removed by the first app that is prepared, when there are no models
             settings.MIGRATION_MODULES.setdefault(self.app_name, f"{self.app_name}.migrations")
             super()._prepare(is_prod)
+        config = apps.get_app_config(self.app_name)
+        if config.models:
+            # without it, Django gives no permissions to the models
+            config.models_module = sys.modules[self.app_name]
 
     def mark_async(self):
         # not on the class, which the other apps share

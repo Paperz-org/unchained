@@ -46,6 +46,31 @@ dev = [
     "ruff>=0.11.2",
     "ty>=0.0.1a13",
     "pytest-asyncio>=1",
+    { include-group = "popular" },
+]
+# Django packages the tests use
+popular = [
+    "django-cors-headers>=4.9.0",
+    "whitenoise>=6.12.0",
+    "django-debug-toolbar>=9.0.0",
+    "django-extensions>=4.1",
+    "django-allauth>=65.23.3",
+    "djangorestframework>=3.18.3",
+    "django-filter>=26.2",
+    "django-import-export>=4.4.8",
+    "django-simple-history>=3.13.0",
+    "django-guardian>=3.5.4",
+    "django-taggit>=7.0.0",
+    "django-mptt>=0.25.0",
+    "django-storages>=1.14.6",
+    "django-ninja-jwt>=5.4.5",
+    "django-axes>=9.1.1",
+    "django-htmx>=1.29.0",
+    "channels>=4.3.2",
+    "django-reversion>=6.5.2",
+    "django-modeltranslation>=0.20.6",
+    "django-model-utils>=5.0.0",
+    "django-polymorphic>=4.11.7",
 ]
 doc = [
     "mkdocs==1.6.1",
