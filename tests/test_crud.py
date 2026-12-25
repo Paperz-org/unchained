@@ -160,6 +160,35 @@ def test_own_schemas(author: Author) -> None:
     assert api.patch(f"/books/{book.pk}", json={"title": "Two"}).json() == {"title": "Two"}
 
 
+def test_objects_shown_inside_others_do_not_cost_a_query_each(django_assert_num_queries: Any) -> None:
+    class Named(Schema):
+        id: int
+        name: str
+
+    class Detailed(Schema):
+        title: str
+        author: Named
+        tags: list[Named]
+
+    api = client(read_schema=Detailed)
+
+    def listed(count: int) -> None:
+        # how many there are, the books, their authors, their tags
+        with django_assert_num_queries(4):
+            items = api.get("/books/").json()["items"]
+        assert [(item["author"]["name"], len(item["tags"])) for item in items] == [("Ann", 1)] * count
+
+    def add(title: str) -> None:
+        book = Book.objects.create(title=title, author=Author.objects.create(name="Ann"))
+        book.tags.add(Tag.objects.create(name="new"))
+
+    add("One")
+    listed(1)
+    for title in ("Two", "Three", "Four"):
+        add(title)
+    listed(4)
+
+
 def test_own_filters(author: Author) -> None:
     class Filters(FilterSchema):
         starts: Annotated[str | None, FilterLookup("title__startswith")] = None

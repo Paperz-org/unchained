@@ -91,7 +91,12 @@ def crud_router(
     update = update_schema or schema("Update", editable, optional_fields="__all__")
     readable = [field for field in fields.values() if field.name in read.model_fields]
     filters = filter_schema or _filters(model, readable)
-    related = [field.name for field in readable if field.many_to_many]
+    # `author: AuthorSchema` reads the author, `author_id` does not
+    related = [
+        field.name
+        for field in readable
+        if field.many_to_many or (field.is_relation and read.model_fields[field.name].alias is None)
+    ]
     key = get_schema_field(model._meta.pk)[0]
     if type(None) in getattr(key, "__args__", ()):  # a new object has no key yet, a path does
         key = next(kind for kind in key.__args__ if kind is not type(None))
