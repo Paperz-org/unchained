@@ -56,6 +56,7 @@ urlpatterns = [path("api/", api.urls)]
 
 ## Deploy
 
-`DJANGO_SECRET_KEY=... unchained serve 0.0.0.0:8000` runs a production server. `main:app` is also an
-application for any WSGI or ASGI server. Both refuse to start without a secret key.
+`DJANGO_SECRET_KEY=... unchained serve 0.0.0.0:8000` runs a production server, uvicorn, with one
+process. `WEB_CONCURRENCY=4` makes it four, each with its own state. `main:app` is also an application for any
+WSGI or ASGI server. Both refuse to start without a secret key.
 With your own server, run `unchained collectstatic` first: the pages of the admin need it.

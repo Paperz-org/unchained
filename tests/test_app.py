@@ -1,5 +1,6 @@
 """`Unchained` itself. There is one per process: each test runs a file in its own."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -266,3 +267,26 @@ def test_pytest_with_a_single_file(tmp_path: Path) -> None:
     )
     ok(UNCHAINED, "manage", "makemigrations", "main", cwd=tmp_path)
     assert "1 passed" in ok("pytest", "-q", "-p", "no:cacheprovider", cwd=tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["def", "async def"])
+def test_production_has_one_server_whatever_the_views(tmp_path: Path, kind: str) -> None:
+    source = f"""
+        import os
+        from unchained import Unchained
+
+        app = Unchained(ALLOWED_HOSTS=["*"])
+
+        @app.get("/pid")
+        {kind} pid() -> int:
+            return os.getpid()
+        """
+    write(tmp_path, source)
+    with serving(UNCHAINED, "serve", "127.0.0.1:PORT", cwd=tmp_path, WEB_CONCURRENCY="2") as client:
+        found = client.get("/api/pid")
+        assert found.headers["server"] == "uvicorn"
+        [log] = tmp_path.glob("server-*.log")
+        deadline = time.monotonic() + 20
+        while log.read_text().count("Application startup complete") < 2:  # one for each process
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.01)

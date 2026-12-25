@@ -91,8 +91,8 @@ class Django(nanodjango.Django):
 
     @property
     def has_async(self):
-        # Django's own server only knows the urls of the first app
-        return self is not Django._first or super().has_async
+        # one server for all: the views never change it
+        return True
 
     def _handler(self, handler):
         """Django's handler, answering with the urls of this app."""

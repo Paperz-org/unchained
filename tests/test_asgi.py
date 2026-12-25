@@ -364,3 +364,76 @@ def test_tools_that_measure_the_middleware_still_do(folder: Path) -> None:
     result = [len(imported), asyncio.run(ask(handler, "/api/plain", {{}}))[2]]
     """
     assert probe(folder, script, PYTHONWARNINGS="ignore") == [8, 200]
+
+
+def test_messages_are_made_when_used(folder: Path) -> None:
+    script = f"""{ASK}
+    from django.contrib.messages.storage.fallback import FallbackStorage
+    made, init = [], FallbackStorage.__init__
+
+    def counted(self, request, *args, **kwargs):
+        made.append(request.path)
+        init(self, request, *args, **kwargs)
+
+    FallbackStorage.__init__ = counted
+
+    async def all_():
+        cookies = {{}}
+        return [(await ask(handler, path, cookies))[-1] for path in ("/api/plain", "/api/say", "/api/hear")]
+
+    handler = Handler()
+    result = [asyncio.run(all_()), made]
+    """
+    answers = ['"ok"', '"said"', '["hello"]']
+    assert probe(folder, script, PYTHONWARNINGS="ignore") == [answers, ["/api/say", "/api/hear"]]
+
+
+def test_a_request_leaves_nothing_behind(folder: Path) -> None:
+    script = f"""{ASK}
+    from django.core.cache import caches
+    from django.http import HttpResponse
+    from django.urls import get_urlconf, set_urlconf
+    closed, seen = [], []
+
+    class Own(HttpResponse):
+        def close(self):
+            closed.append("own")
+            super().close()
+
+    async def view(request):
+        set_urlconf("elsewhere")
+        caches["default"].close = lambda **_: closed.append("cache")
+        response = kind("a")
+        response._resource_closers.append(lambda: closed.append("resource"))
+        response._resource_closers.append(lambda: 1 / 0)
+        response._resource_closers.pop(0)
+        seen.append(response)
+        return response
+
+    async def all_(handler):
+        closed.clear()
+        await ask(handler, "/page/", {{}})
+        return [closed.copy(), get_urlconf(), seen[-1].closed, len(seen[-1]._resource_closers)]
+
+    from django.urls import path
+    import types
+    urls = types.ModuleType("urls")
+    urls.urlpatterns = [path("page/", view)]
+    result = []
+    for kind in (HttpResponse, Own):
+        for made in (ASGIHandler, Handler):
+            handler = made()
+            request_class = handler.request_class
+
+            def request(*args):
+                given = request_class(*args)
+                given.urlconf = urls
+                return given
+
+            handler.request_class = request
+            result.append(asyncio.run(all_(handler)))
+    """
+    django, ours, django_own, ours_own = probe(folder, script, PYTHONWARNINGS="ignore")
+    assert ours == django
+    assert ours_own == django_own
+    assert "own" in ours_own[0] and ours[1:] == [None, True, 0]

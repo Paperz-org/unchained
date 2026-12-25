@@ -8,6 +8,7 @@ with lent():
     from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
     from ninja.errors import HttpError, ValidationError
 
+    from ._answering import answer_directly
     from ._reading import read_directly
     from .context import BaseState
     from .injection import Depends
@@ -17,6 +18,7 @@ with lent():
     from .settings import UnchainedSettings
 
 read_directly()
+answer_directly()
 
 if TYPE_CHECKING:
     from .app import Unchained

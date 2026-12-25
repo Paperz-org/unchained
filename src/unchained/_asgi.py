@@ -5,22 +5,27 @@ Django 5.2 to 6.1 go there for each step of each middleware, and to clean the da
 connections of requests that opened none. https://code.djangoproject.com/ticket/37177
 """
 
+import builtins
 import os
 from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from threading import RLock
 from types import FunctionType, SimpleNamespace
 from typing import Any
 
 from asgiref.sync import AsyncToSync, SyncToAsync, markcoroutinefunction, sync_to_async
 from django.conf import settings
+from django.contrib.messages.storage import default_storage
 from django.core import signals
 from django.core.cache import close_caches
 from django.core.handlers import base as django_base
 from django.core.handlers.asgi import ASGIHandler
 from django.db import close_old_connections, connections, reset_queries
+from django.http.response import HttpResponseBase
 from django.utils.deprecation import MiddlewareMixin
+from django.utils.functional import SimpleLazyObject, empty
 from django.utils.module_loading import import_string
 
 base: Any = django_base  # its stubs lack what is used here
@@ -53,9 +58,30 @@ class DirectSession(Direct):
 
 
 class DirectMessages(Direct):
+    """Makes the messages of a request when they are first used."""
+
+    def process_request(self, request: Any) -> None:
+        if hasattr(request, "session") and settings.MESSAGE_STORAGE.startswith("django.contrib.messages.storage."):
+            request._messages = SimpleLazyObject(partial(default_storage, request))
+        else:
+            middleware: Any = super()
+            middleware.process_request(request)
+
+    def process_response(self, request: Any, response: Any) -> Any:
+        if self._unused(request):
+            return response
+        middleware: Any = super()
+        return middleware.process_response(request, response)
+
+    def _unused(self, request: Any) -> bool:
+        messages = getattr(request, "_messages", None)
+        return type(messages) is SimpleLazyObject and vars(messages)["_wrapped"] is empty
+
     def blocks(self, request: Any) -> bool:
         messages = getattr(request, "_messages", None)
-        return bool(getattr(messages, "used", True) or getattr(messages, "added_new", True))
+        return not self._unused(request) and bool(
+            getattr(messages, "used", True) or getattr(messages, "added_new", True)
+        )
 
 
 class DirectCsrf(Direct):
@@ -196,6 +222,20 @@ async def _started(sender: Any, **named: Any) -> Any:
     return await signals.request_started.asend(sender=sender, **named)
 
 
+def _with(function: Any, **names: Any) -> Any:
+    """`function`, with other globals: Django's code, not a copy of it."""
+    return FunctionType(function.__code__, {**function.__globals__, **names}, function.__name__, function.__defaults__)
+
+
+def _tidy(sender: Any) -> None:
+    """What `request_finished` does when there is no connection."""
+    close_caches()
+    base.reset_urlconf(sender)
+
+
+_close = _with(HttpResponseBase.close, signals=SimpleNamespace(request_finished=SimpleNamespace(send=_tidy)))
+
+
 def _closing(close: Any) -> Callable[[], Awaitable[None]]:
     response = close.__self__
 
@@ -206,16 +246,22 @@ def _closing(close: Any) -> Callable[[], Awaitable[None]]:
             and _only_cleans(signals.request_finished, response._handler_class)
             and not connections.all(initialized_only=True)
         ):
-            close()
+            if type(response).close is HttpResponseBase.close:
+                _close(response)
+            else:
+                close()
         else:
             await sync_to_async(close)()
 
     return closed
 
 
-def _with(function: Any, **names: Any) -> Any:
-    """`function`, with other globals: Django's code, not a copy of it."""
-    return FunctionType(function.__code__, {**function.__globals__, **names}, function.__name__, function.__defaults__)
+class RequestProcessed(Exception):
+    """What Django raises once it has answered: it makes this class again for each request."""
+
+
+def _build_class(body: Any, name: str, *bases: Any, **options: Any) -> Any:
+    return RequestProcessed if name == "RequestProcessed" else builtins.__build_class__(body, name, *bases, **options)
 
 
 _loading = RLock()
@@ -273,6 +319,7 @@ class Handler(ASGIHandler):
 
     _handle = _with(
         ASGIHandler.handle,
+        __builtins__={**vars(builtins), "__build_class__": _build_class},
         sync_to_async=_closing,
         signals=SimpleNamespace(
             request_started=SimpleNamespace(asend=_started), request_finished=signals.request_finished

@@ -5,7 +5,7 @@ description = "Django's engine with FastAPI's interface."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    # its fixes for sync code around async views, see _middleware.py
+    # its fixes for sync code around async views, see _asgi.py
     "asgiref>=3.14",
     "django-jazzmin>=4",
     "django-ninja>=1.8,<2",

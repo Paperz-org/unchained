@@ -1,0 +1,389 @@
+"""Answers written in one go, and objects made from rows without `__init__`: as ninja and Django do it."""
+
+import datetime
+import json
+import pickle
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from functools import partial
+from typing import Annotated, Any
+
+import pytest
+from django.db import models
+from django.db.models.signals import post_init, pre_init
+from django.test.utils import isolate_apps
+from ninja.renderers import JSONRenderer
+from pydantic import ConfigDict, Field, computed_field, field_serializer, field_validator, model_serializer
+
+from tests.shelf.models import Author, Book, Tag
+from unchained import API, Schema, Status, _answering, _reading
+from unchained.testing import TestClient
+
+pytestmark = pytest.mark.django_db
+
+
+class Native(Schema):
+    title: str
+    in_print: bool
+    secret: str | None = None
+
+
+class Dated(Schema):
+    added: datetime.datetime
+    title: str
+
+
+class Loose(Schema):
+    extra: dict[str, Any]
+    id: Any
+
+
+class Written(Schema):
+    title: str
+
+    @field_serializer("title")
+    def louder(self, value: str) -> str:
+        return value.upper()
+
+
+class Whole(Schema):
+    title: str
+
+    @model_serializer
+    def alone(self) -> str:
+        return self.title
+
+
+class Computed(Schema):
+    title: str
+
+    @computed_field
+    def length(self) -> int:
+        return len(self.title)
+
+
+class Checked(Schema):
+    title: Annotated[str, Field(max_length=12)]
+
+    @field_validator("title")
+    @classmethod
+    def louder(cls, value: str) -> str:
+        return value + "!"
+
+
+class Renamed(Schema):
+    model_config = ConfigDict(populate_by_name=True)
+    writer: int = Field(alias="author_id")
+    name: str = Field(validation_alias="title", serialization_alias="called")
+
+
+WHEN = datetime.datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.UTC)
+
+
+class WrittenDate(Schema):
+    title: str
+
+    @field_serializer("title")
+    def when(self, _: str) -> datetime.datetime:
+        return WHEN
+
+
+class WholeDate(Schema):
+    title: str
+
+    @model_serializer
+    def when(self) -> dict[str, Any]:
+        return {"when": WHEN}
+
+
+class ComputedDate(Schema):
+    title: str
+
+    @computed_field
+    def when(self) -> datetime.datetime:
+        return WHEN
+
+
+class Author_(Schema):
+    name: str
+
+
+class Nested(Schema):
+    author: Author_
+
+
+SHORT = [Native, Dated, Loose, Written, Whole, Computed, Checked, Renamed, WrittenDate, WholeDate, ComputedDate]
+LONG: list[Any] = [Nested]
+OPTIONS: list[dict[str, Any]] = [
+    {},
+    {"by_alias": False},
+    {"exclude_unset": True},
+    {"exclude_defaults": True},
+    {"exclude_none": True},
+]
+
+
+@pytest.fixture
+def books() -> list[Book]:
+    author = Author.objects.create(name="Ann")
+    for title in ("One", 'é "2" \u2028 <b>', "日本 🎉"):
+        Book.objects.create(title=title, author=author, extra={"a": [1, None, 2.5]})
+    return list(Book.objects.order_by("title"))
+
+
+@pytest.fixture
+def by_ninja(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
+    """The answers left to ninja."""
+    left: list[Any] = []
+    ninja = _answering._ninja
+
+    def counted(*args: Any) -> Any:
+        left.append(args)
+        return ninja(*args)
+
+    monkeypatch.setattr(_answering, "_ninja", counted)
+    yield left
+
+
+def answers(response: Any, view: Callable[[], Any], api: API | None = None, **options: Any) -> list[Any]:
+    """The answer, then ninja's."""
+    api = api or API()
+    api.get("/", response=response, **options)(view)
+    found = []
+    for direct in (True, False):
+        with pytest.MonkeyPatch.context() as patched:
+            if not direct:
+                patched.setattr(_answering, "is_plain", lambda *_: False)
+            answer = TestClient(api).get("/")
+            found.append((answer.status_code, json.loads(answer.content), answer["Content-Type"]))
+    return found
+
+
+@pytest.mark.parametrize("options", OPTIONS, ids=str)
+@pytest.mark.parametrize("schema", [*SHORT, *LONG])
+def test_the_same_as_ninja(books: list[Book], by_ninja: list[Any], schema: Any, options: dict[str, Any]) -> None:
+    for response, view in (
+        (schema, lambda: books[0]),
+        (list[schema], lambda: books),
+        (list[schema], lambda: Book.objects.order_by("title")),
+        ({201: list[schema]}, lambda: books),
+    ):
+        by_ninja.clear()
+        direct, expected = answers(response, view, **options)
+        assert direct == expected
+        assert len(by_ninja) == (1 if schema in SHORT else 2)
+
+
+def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
+    for response, view in (
+        (list[Native], lambda: books[:0]),
+        (list[Native], lambda: [books[0], {"title": "a", "in_print": True}]),
+        (list[Native], lambda: Book.objects.values("title", "in_print")),
+        (Native | None, lambda: None),
+        (Native | None, lambda: books[0]),
+        (Annotated[list[Native], Field(max_length=9)], lambda: books),
+        ({200: Native, 201: list[Native]}, lambda: Status(201, books)),
+        (Any, lambda: "text"),
+    ):
+        by_ninja.clear()
+        direct, expected = answers(response, view)
+        assert direct == expected
+        assert len(by_ninja) == 2
+
+
+@pytest.mark.parametrize("many", [True, False])
+def test_the_same_errors(books: list[Book], many: bool) -> None:
+    books[0].title = "x" * 13
+    api = API()
+    api.get("/", response=list[Checked] if many else Checked)(lambda: books if many else books[0])
+    found = []
+    for direct in (True, False):
+        with pytest.MonkeyPatch.context() as patched:
+            if not direct:
+                patched.setattr(_answering, "is_plain", lambda *_: False)
+            with pytest.raises(Exception) as error:
+                TestClient(api).get("/")
+        found.append((type(error.value), str(error.value)))
+    assert found[0] == found[1]
+    assert "max_length" in found[0][1] or "at most 12" in found[0][1]
+
+
+def test_an_own_renderer_is_used(books: list[Book]) -> None:
+    class Wrapped(JSONRenderer):
+        def render(self, request: Any, data: Any, *, response_status: int) -> Any:
+            return json.dumps({"data": data})
+
+    class Sorted(JSONRenderer):
+        def __init__(self) -> None:
+            self.json_dumps_params = {"indent": 2}
+
+    direct, expected = answers(list[Native], lambda: books, API(renderer=Wrapped()))
+    assert direct == expected
+    assert [*direct[1]] == ["data"]
+    api = API(renderer=Sorted())
+    api.get("/", response=Native)(lambda: books[0])
+    assert TestClient(api).get("/").content.startswith(b'{\n  "title"')
+
+
+@isolate_apps("tests.shelf")
+def test_numbers() -> None:
+    class Measure(models.Model):
+        value = models.FloatField()
+        big = models.BigIntegerField()
+        exact = models.DecimalField(max_digits=9, decimal_places=2)
+
+        class Meta:
+            app_label = "shelf"
+
+    class Out(Schema):
+        value: float
+        big: int
+
+    class Exact(Schema):
+        exact: Decimal
+
+    for value in (1e16, 0.1 + 0.2, -0.0, float("inf"), float("-inf"), 5e-324, 3.0):
+        row = Measure(value=value, big=2**63 - 1, exact=Decimal("1.10"))
+        for response in (list[Out], list[Exact]):
+            direct, expected = answers(response, partial(list, [row]))
+            assert repr(direct) == repr(expected)
+    direct, expected = answers(Out, lambda: Measure(value=float("nan"), big=1))
+    assert repr(direct) == repr(expected)
+    assert "nan" in repr(direct)
+
+
+# objects made from rows
+
+
+def state(made: Any) -> Any:
+    kept = {**vars(made)}
+    names = [*kept]
+    # Django makes `fields_cache` when it is first read
+    return type(made), names, {"fields_cache": {}, **vars(kept.pop("_state"))}, kept
+
+
+def both(kind: Any, values: tuple[Any, ...], names: list[str] | None = None) -> tuple[Any, Any]:
+    names = names or [field.attname for field in kind._meta.concrete_fields]
+    return kind.from_db("default", names, values), _reading._from_db(kind, "default", names, values)
+
+
+def test_an_object_is_the_one_django_makes(books: list[Book]) -> None:
+    row = Book.objects.values_list().first()
+    assert row
+    made, expected = both(Book, row)
+    assert state(made) == state(expected)
+    copies = [state(pickle.loads(pickle.dumps(one))) for one in (made, expected)]
+    assert copies[0] == copies[1]
+    assert made.author.name == "Ann"
+    made.title = "Changed"
+    made.save()
+    assert Book.objects.get(pk=made.pk).title == "Changed"
+    partial, expected = both(Author, (1,), ["id"])
+    assert state(partial) == state(expected)
+    assert partial.get_deferred_fields() == {"name"}
+
+
+@pytest.mark.parametrize("signal", [pre_init, post_init])
+def test_signals_are_sent(signal: Any) -> None:
+    seen: list[Any] = []
+
+    def receiver(sender: Any, **_: Any) -> None:
+        seen.append(sender)
+
+    signal.connect(receiver, sender=Tag)
+    try:
+        both(Tag, (1, "a"))
+        both(Author, (1, "a"))
+    finally:
+        signal.disconnect(receiver, sender=Tag)
+    assert seen == [Tag, Tag]
+    both(Tag, (1, "a"))
+    assert len(seen) == 2
+
+
+@isolate_apps("tests.shelf")
+def test_models_that_do_more_keep_it() -> None:
+    class Upper:
+        def __set__(self, instance: Any, value: Any) -> None:
+            vars(instance)["name"] = value.upper()
+
+        def __get__(self, instance: Any, owner: Any = None) -> Any:
+            return vars(instance)["name"] if instance else self
+
+    class UpperField(models.CharField):
+        def contribute_to_class(self, cls: Any, name: str, private_only: bool = False) -> None:
+            super().contribute_to_class(cls, name, private_only)
+            setattr(cls, name, Upper())
+
+    class Meta:
+        app_label = "shelf"
+
+    class Base:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.seen = True
+
+    class Last:
+        def __init__(self) -> None:
+            self.last = True
+
+    name: Any = models.CharField(max_length=9)
+
+    def model(title: str, *bases: Any, **attrs: Any) -> Any:
+        return type(title, bases, {"__module__": __name__, "Meta": Meta, "name": name.clone(), **attrs})
+
+    def setter(self: Any, key: str, value: Any) -> None:
+        object.__setattr__(self, key, value * 2 if key == "name" else value)
+
+    def new(cls: Any, *args: Any) -> Any:
+        made = object.__new__(cls)
+        made.made = True
+        return made
+
+    kinds = [
+        model("WithInit", Base, models.Model),
+        model("WithLast", models.Model, Last),
+        model("WithDescriptor", models.Model, name=UpperField(max_length=9)),
+        model("WithSetattr", models.Model, __setattr__=setter),
+        model("WithNew", models.Model, __new__=new),
+    ]
+    plain = state(both(model("Usual", models.Model), (1, "a"))[0])
+    for kind in kinds:
+        assert _reading._columns(kind) is None
+        made, expected = both(kind, (1, "a"))
+        assert state(made) == state(expected)
+        assert state(made)[1:] != plain[1:], kind
+
+
+@isolate_apps("tests.shelf")
+def test_an_own_from_db_can_give_deferred_values() -> None:
+    class Late(models.Model):
+        name = models.CharField(max_length=9)
+
+        class Meta:
+            app_label = "shelf"
+
+        @classmethod
+        def from_db(cls, db: Any, field_names: Any, values: Any, **options: Any) -> Any:
+            return super().from_db(db, field_names, (values[0], models.DEFERRED), **options)
+
+    assert Late.from_db("default", ["id", "name"], (1, "a")).get_deferred_fields() == {"name"}
+
+
+@isolate_apps("tests.shelf")
+def test_inherited_columns() -> None:
+    class Place(models.Model):
+        name = models.CharField(max_length=9)
+
+        class Meta:
+            app_label = "shelf"
+
+    class Bar(Place):
+        beers = models.IntegerField()
+
+        class Meta:
+            app_label = "shelf"
+
+    assert _reading._columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
+    made, expected = both(Bar, (1, "a", 1, 3))
+    assert state(made) == state(expected)

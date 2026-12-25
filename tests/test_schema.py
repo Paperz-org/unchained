@@ -141,7 +141,7 @@ def detours(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
 def by_ninja(schema: Any, source: Any) -> Any:
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr("unchained._reading._is_plain", lambda *_: False)
+        patched.setattr("unchained._reading.is_plain", lambda *_: False)
         return schema.model_validate(source)
 
 
