@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -53,12 +54,22 @@ def probe(folder: Path, code: str, **env: str) -> Any:
     return json.loads(ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, **env))
 
 
+# a range for each pytest-xdist worker, below the ports the system hands out: no two tests get the same
+_ports = count(20_000 + 1_000 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw")))
+
+
+def free_port() -> int:
+    for port in _ports:
+        with socket.socket() as probed:
+            if probed.connect_ex(("127.0.0.1", port)):
+                return port
+    raise AssertionError("no free port")
+
+
 @contextmanager
 def serving(*command: str, cwd: Path, **extra: str) -> Iterator[httpx.Client]:
     """The server started by `command`, where HOST and PORT are filled in."""
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        port = str(free.getsockname()[1])
+    port = str(free_port())
     log = cwd / f"server-{port}.log"
     with log.open("w") as output:
         server = subprocess.Popen(

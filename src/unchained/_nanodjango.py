@@ -44,6 +44,17 @@ class Django(nanodjango.Django):
         self._prepared = False
         self._urls = []
 
+    def _config(self, _settings):
+        try:
+            super()._config(_settings)
+        except ImproperlyConfigured as error:
+            if "AUTH_USER_MODEL refers to" not in str(error):
+                raise
+            raise ImproperlyConfigured(
+                f"{settings.AUTH_USER_MODEL}: Django needs the user model before this file declares its own. "
+                "Put it in an app, listed in EXTRA_APPS"
+            ) from error
+
     @contextmanager
     def _own_urls(self):
         """nanodjango adds the urls to a global: ours, in here."""

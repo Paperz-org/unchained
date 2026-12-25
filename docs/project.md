@@ -35,6 +35,9 @@ added with `@app.admin`; those of an app with `app.admin.register(Model)`, and r
 
 Import the models of an app below `app = Unchained(...)`: Django needs its settings first.
 
+A user model of your own goes in an app too, with `EXTRA_APPS=["accounts"]` and `AUTH_USER_MODEL="accounts.User"`:
+Django needs it before the file is read to the end.
+
 Import from `unchained` rather than `ninja` in the file: ninja can't be imported before there is an app, and
 import sorters put it first. `HttpError` and the other everyday names are there, and authentication is in
 `unchained.security`. Your apps can import ninja as they like.

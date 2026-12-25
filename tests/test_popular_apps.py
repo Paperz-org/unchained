@@ -1,7 +1,7 @@
 """Popular Django packages in a single file: migrated and served like a user would, then used."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from textwrap import dedent
@@ -9,7 +9,7 @@ from textwrap import dedent
 import httpx
 import pytest
 
-from .servers import ok, probe, serving, write
+from .servers import ok, probe, run, serving, write
 
 PASSWORD = "for the tests"  # DJANGO_SUPERUSER_PASSWORD
 
@@ -18,6 +18,8 @@ from django.db import models
 from unchained import Request, Unchained
 
 """
+UVICORN = ("uvicorn", "main:app", "--port", "PORT")
+GUNICORN = ("gunicorn", "main:app", "--bind", "127.0.0.1:PORT")
 BOOK = """
 class Book(models.Model):
     title = models.CharField(max_length=20)
@@ -25,14 +27,14 @@ class Book(models.Model):
 
 
 @contextmanager
-def site(folder: Path, *source: str, admin: bool = False) -> Iterator[httpx.Client]:
+def site(folder: Path, *source: str, admin: bool = False, server: Sequence[str] = UVICORN) -> Iterator[httpx.Client]:
     write(folder, START + "\n".join(dedent(part) for part in source))
     ok("unchained", "migrations", "create", cwd=folder)
     ok("unchained", "migrations", "apply", cwd=folder)
     if admin:
         ok("unchained", "createsuperuser", "root", "root@example.com", "--noinput", cwd=folder)
         ok("unchained", "collectstatic", cwd=folder)
-    with serving("uvicorn", "main:app", "--port", "PORT", cwd=folder) as client:
+    with serving(*server, cwd=folder) as client:
         yield client
 
 
@@ -196,7 +198,9 @@ def test_guardian(tmp_path: Path) -> None:
 # models
 
 
-def test_simple_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize("server", [UVICORN, GUNICORN], ids=["uvicorn", "gunicorn"])
+def test_simple_history_knows_who(tmp_path: Path, server: Sequence[str]) -> None:
+    """Its middleware leaves the request in a context: views have to find it, in whatever thread they run."""
     app = """
         app = Unchained(
             EXTRA_APPS=["simple_history"],
@@ -211,14 +215,21 @@ def test_simple_history(tmp_path: Path) -> None:
 
         app.crud(Book)
 
+        @app.post("/async")
+        async def create(title: str) -> None:
+            await Book.objects.acreate(title=title)
+
         @app.get("/versions")
-        def versions() -> list[str]:
-            return [version.title for version in Book.history.order_by("history_id")]
+        def versions() -> list[list[str | None]]:
+            found = Book.history.order_by("history_id")
+            return [[version.title, version.history_user and version.history_user.username] for version in found]
         """
-    with site(tmp_path, app) as client:
+    with site(tmp_path, app, admin=True, server=server) as client:
         book = client.post("/api/books/", json={"title": "A"}).json()["id"]
+        assert log_in(client) == 302
         client.patch(f"/api/books/{book}", json={"title": "B"})
-        assert client.get("/api/versions").json() == ["A", "B"]
+        client.post("/api/async?title=C")
+        assert client.get("/api/versions").json() == [["A", None], ["B", "root"], ["C", "root"]]
 
 
 def test_reversion(tmp_path: Path) -> None:
@@ -484,6 +495,80 @@ def test_channels(tmp_path: Path) -> None:
     assert probe(tmp_path, ask, PYTHONWARNINGS="ignore") == ["http", ["hello"]]
 
 
+# the user model, and packages that look for modules in the apps
+
+USER = """
+    from django.contrib.auth.models import AbstractUser
+    from django.db import models
+
+    class User(AbstractUser):
+        nick = models.CharField(max_length=20, default="none")
+    """
+
+
+def test_a_user_model_for_several_packages(tmp_path: Path) -> None:
+    write(tmp_path, "", "accounts/migrations/__init__.py")
+    write(tmp_path, USER, "accounts/models.py")
+    app = """
+        app = Unchained(
+            AUTH_USER_MODEL="accounts.User",
+            EXTRA_APPS=["accounts", "allauth", "allauth.account", "guardian", "simple_history"],
+            MIDDLEWARE=lambda default: [*default, "allauth.account.middleware.AccountMiddleware"],
+            AUTHENTICATION_BACKENDS=["allauth.account.auth_backends.AuthenticationBackend"],
+            ACCOUNT_EMAIL_VERIFICATION="none",
+            GUARDIAN_MONKEY_PATCH_USER=False,
+        )
+
+        from django.urls import include
+        from unchained.security import django_auth
+
+        app.route("accounts/", include=include("allauth.urls"))
+
+        @app.get("/me", auth=django_auth)
+        def me(request: Request) -> list[str]:
+            return [request.user.username, request.user.nick]
+        """
+    with site(tmp_path, app) as client:
+        client.get("/accounts/signup/")
+        form = {"username": "ann", "password1": "Xk29fjw!!a", "password2": "Xk29fjw!!a"}
+        form["csrfmiddlewaretoken"] = client.cookies["csrftoken"]
+        client.post("/accounts/signup/", data=form)
+        assert client.get("/api/me").json() == ["ann", "none"]
+
+
+def test_a_user_model_in_the_file_is_too_late(tmp_path: Path) -> None:
+    write(tmp_path, START + 'app = Unchained(AUTH_USER_MODEL="main.User")\n' + dedent(USER))
+    refused = run("unchained", "migrations", "create", cwd=tmp_path)
+    assert refused.returncode and "main.User: Django needs the user model before this file" in refused.stderr
+
+
+def test_modules_found_in_an_app(tmp_path: Path) -> None:
+    write(tmp_path, "", "shop/migrations/__init__.py")
+    model = "from django.db import models\nclass Item(models.Model):\n    name = models.CharField(max_length=20)\n"
+    write(tmp_path, model, "shop/models.py")
+    translation = """
+        from modeltranslation.translator import TranslationOptions, register
+        from .models import Item
+
+        @register(Item)
+        class Translated(TranslationOptions):
+            fields = ("name",)
+        """
+    write(tmp_path, translation, "shop/translation.py")
+    app = """
+        app = Unchained(
+            LANGUAGES=[("en", "English"), ("fr", "French")],
+            LANGUAGE_CODE="en",
+            INSTALLED_APPS=lambda default: ["modeltranslation", *default, "shop"],
+        )
+        from shop.models import Item
+
+        app.crud(Item)
+        """
+    with site(tmp_path, app) as client:
+        assert client.post("/api/items/", json={"name": "tea", "name_fr": "thé"}).json()["name_fr"] == "thé"
+
+
 # what guardian revealed
 
 
@@ -499,3 +584,22 @@ def test_the_models_of_the_file_have_permissions(tmp_path: Path, command: tuple[
         result = sorted(found.values_list("codename", flat=True))
         """
     assert probe(tmp_path, look) == ["add_book", "change_book", "delete_book", "view_book"]
+
+
+def test_a_member_of_the_staff_with_one_permission(tmp_path: Path) -> None:
+    view = """
+        app.admin.register(Book)
+
+        @app.post("/allow")
+        def allow() -> None:
+            from django.contrib.auth.models import Permission, User
+
+            user = User.objects.get()
+            user.is_superuser = False
+            user.save()
+            user.user_permissions.add(Permission.objects.get(codename="view_book"))
+        """
+    with site(tmp_path, "app = Unchained()", BOOK, view, admin=True) as client:
+        client.post("/api/allow")
+        assert log_in(client) == 302
+        assert [client.get(f"/admin/main/book/{page}").status_code for page in ("", "add/")] == [200, 403]
