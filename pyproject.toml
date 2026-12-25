@@ -5,13 +5,16 @@ description = "Django's engine with FastAPI's interface."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    # its fixes for sync code around async views, see _middleware.py
+    "asgiref>=3.14",
     "django-jazzmin>=4",
     "django-ninja>=1.8,<2",
     # the app builds on parts of nanodjango that are not public
     "nanodjango>=0.18,<0.19",
     "pydantic-settings>=2.8.1",
     "typing-extensions>=4.12",
-    "uvicorn>=0.34.0",
+    # standard: without uvloop and httptools, it answers about a third less requests
+    "uvicorn[standard]>=0.34.0",
 ]
 
 authors = [
