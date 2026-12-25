@@ -15,9 +15,11 @@ from inspect import Parameter
 from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 
 from asgiref.sync import sync_to_async
+from django.db.models import QuerySet
 from django.http import HttpRequest
 from ninja.errors import ConfigError
 
+from .asyncdb import run_sync
 from .custom import BaseCustom
 from .request import as_request
 
@@ -227,7 +229,10 @@ def injectable(view: Call) -> Call:
 
         async def aanswer(request: HttpRequest, **values: Any) -> Any:
             async with _aresolved(view, request, values) as arguments:
-                return await _acall(view, arguments)
+                result = await _acall(view, arguments)
+                if isinstance(result, QuerySet):
+                    await run_sync(bool, result)  # reads it: ninja would do it where Django forbids it
+                return result
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = aanswer

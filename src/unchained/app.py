@@ -11,6 +11,7 @@ from . import context
 from ._nanodjango import Django
 from ._settings import read_again
 from .admin import UnchainedAdmin
+from .asyncdb.scopes import install
 from .context import BaseState, SettingsT, StateT
 from .injection import Call, automatic
 from .lifespan import Lifespan, LifespanFunction, Message, Receive, Send
@@ -93,6 +94,7 @@ class Unchained(API, Django, Generic[StateT, SettingsT]):
     def _prepare(self, is_prod: bool = False) -> None:
         self._check_secret(is_prod)
         super()._prepare(is_prod)
+        install()
 
     def _pre_xsgi(self, is_prod: bool = True) -> None:
         self._check_secret(is_prod)

@@ -126,6 +126,8 @@ def load(settings: UnchainedSettings | None, given: dict[str, Any]) -> tuple[Unc
             settings, django = _from_module(module)
     django = {**DEFAULTS, **django, **in_capitals(settings), **given}
     django["INSTALLED_APPS"] = partial(_with_theme, django.get("INSTALLED_APPS"))
+    if "DATABASES" in django:
+        django["DATABASES"] = partial(_with_async_engines, django["DATABASES"])
     return settings, django
 
 
@@ -152,3 +154,15 @@ def _with_theme(given: list[str] | Callable[[list[str]], list[str]] | None, defa
         return apps
     changed: Any = given(apps) if callable(given) else given
     return list(changed)
+
+
+ASYNC_ENGINES = {f"django.db.backends.{name}": f"unchained.asyncdb.{name}" for name in ("postgresql", "mysql")}
+
+
+def _with_async_engines(given: Any, default: Any) -> Any:
+    """The engines of Django that can wait for the database without a thread."""
+    databases: Any = given(default) if callable(given) else given
+    return {
+        alias: {**options, "ENGINE": ASYNC_ENGINES.get(options["ENGINE"], options["ENGINE"])} if options else options
+        for alias, options in databases.items()
+    }

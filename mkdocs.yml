@@ -82,6 +82,7 @@ nav:
   - Dependency injection: injection.md
   - CRUD: crud.md
   - Settings, state and lifespan: app.md
+  - Database: database.md
   - Commands: commands.md
   - Django apps and deployment: project.md
   - Testing: testing.md

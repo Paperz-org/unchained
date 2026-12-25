@@ -17,8 +17,16 @@ Where things are:
 | `app.py` | `Unchained`: Django in one file, with the API, the state and the lifespan |
 | `settings.py`, `context.py` | Where settings come from; the app, state and settings dependencies |
 | `cli.py` | The commands |
+| `asyncdb/` | Django's ORM on async drivers. It imports nothing from the rest, to become a project of its own |
 
 `tests/test_docs.py` runs the examples of these pages and checks what `curl` answers. `tests/test_shop.py` runs
 the larger example in development and in production.
 
-`app.py` uses private parts of nanodjango, which is why its minor version is pinned.
+`tests/test_asyncdb.py` needs database servers, and skips those it is not given (not in the CI):
+
+```bash
+POSTGRESQL=postgres@127.0.0.1:5432 MYSQL=root@127.0.0.1:3306 uv run pytest tests/test_asyncdb.py
+```
+
+`app.py` uses private parts of nanodjango, which is why its minor version is pinned. `asyncdb` builds on the
+adapters of SQLAlchemy for async drivers, pinned for the same reason.

@@ -10,6 +10,7 @@ with lent():
 
     from ._answering import answer_directly
     from ._reading import read_directly
+    from .asyncdb import atomic, run_sync
     from .context import BaseState
     from .injection import Depends
     from .params import Body, Cookie, File, Form, Header, Path, Query, QueryParams
@@ -57,5 +58,7 @@ __all__ = [
     "UnchainedSettings",
     "UploadedFile",
     "ValidationError",
+    "atomic",
     "paginate",
+    "run_sync",
 ]

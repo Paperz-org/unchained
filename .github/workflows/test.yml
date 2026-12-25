@@ -13,6 +13,22 @@ jobs:
           - { python: "3.11", django: "5.2" }
           - { python: "3.12", django: "6.0" }
           - { python: "3.14", django: "6.1" }
+    services:
+      postgresql:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 2s --health-retries 60
+    env:
+      POSTGRESQL: postgres@127.0.0.1:5432
+      MYSQL: root@127.0.0.1:3306
     steps:
       - name: Checkout
         uses: actions/checkout@v4

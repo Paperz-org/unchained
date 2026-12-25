@@ -12,6 +12,8 @@ dependencies = [
     # the app builds on parts of nanodjango that are not public
     "nanodjango>=0.18,<0.19",
     "pydantic-settings>=2.8.1",
+    # its greenlets, async drivers and pool, for Django's ORM: see asyncdb, which builds on its adapters
+    "sqlalchemy[asyncio]>=2.1,<2.2",
     "typing-extensions>=4.12",
     # standard: without uvloop and httptools, it answers about a third less requests
     "uvicorn[standard]>=0.34.0",
@@ -21,6 +23,10 @@ authors = [
     { name = "Paul Brochard", email = "paul.brochard96@gmail.com" },
     { name = "Maxime De Pachtere", email = "maxime.depachtere@gmail.com" },
 ]
+
+[project.optional-dependencies]
+postgresql = ["psycopg[binary,pool]>=3.2"]
+mysql = ["aiomysql>=0.3", "cryptography"]
 
 [project.scripts]
 unchained = "unchained.cli:main"
@@ -49,6 +55,7 @@ dev = [
     "ruff>=0.11.2",
     "ty>=0.0.1a13",
     "pytest-asyncio>=1",
+    "unchained[postgresql,mysql]",
     { include-group = "popular" },
 ]
 # Django packages the tests use
@@ -94,8 +101,13 @@ files = ["src/unchained", "tests", "examples"]
 exclude = ["^tests/(functional|integration|unit|utils)/"]
 
 [[tool.mypy.overrides]]
-module = "nanodjango.*"
+module = ["nanodjango.*", "aiomysql.*", "MySQLdb.*", "pymysql.*"]
 ignore_missing_imports = true
+
+# adapters between classes of SQLAlchemy and Django, which are not all typed
+[[tool.mypy.overrides]]
+module = "unchained.asyncdb.*"
+disallow_untyped_calls = false
 
 [tool.pyright]
 include = ["src/unchained", "examples"]
@@ -122,6 +134,7 @@ pythonpath = ["."]
 addopts = "-n 3"
 
 [tool.coverage.run]
+concurrency = ["greenlet", "thread"]
 source = ["unchained"]
 branch = true
 patch = ["subprocess"]
@@ -130,7 +143,7 @@ sigterm = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-exclude_also = ["if TYPE_CHECKING:"]
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError"]
 
 [tool.setuptools_scm]
 version_scheme = "guess-next-dev"
