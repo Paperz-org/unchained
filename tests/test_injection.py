@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import threading
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from typing import Annotated, Any
 
@@ -14,7 +16,7 @@ from ninja.streaming import JSONL
 
 from unchained import API, BaseState, Depends, Field, Header, Query, QueryParams, Request, Router, Schema, paginate
 from unchained.dependencies import BaseCustom
-from unchained.injection import injectable
+from unchained.injection import automatic, injectable
 from unchained.testing import TestAsyncClient, TestClient, override
 
 
@@ -550,3 +552,45 @@ def test_the_body_as_json() -> None:
     broken: Any = "{"
     refused = client.post("/", data=broken)
     assert (refused.status_code, refused.json()["detail"][0]["type"]) == (422, "json_invalid")
+
+
+# cost
+
+
+def test_nothing_is_left_to_the_garbage_collector() -> None:
+    def view(user: Annotated[str, Depends(user)]) -> str:
+        return user
+
+    async def aview(user: Annotated[str, Depends(atoken)]) -> str:
+        return user
+
+    request = RequestFactory().get("/")
+    answer, aanswer = injectable(view), injectable(aview)
+
+    async def ask() -> int:
+        await aanswer(request)
+        gc.collect()
+        answer(request)
+        await aanswer(request)
+        return gc.collect()
+
+    gc.disable()
+    try:
+        assert asyncio.run(ask()) == 0
+    finally:
+        gc.enable()
+
+
+def test_the_state_needs_no_thread_in_an_async_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock:
+        """Filled like the state, the settings and the app."""
+
+        def __init__(self) -> None:
+            self.thread = threading.get_ident()
+
+    monkeypatch.setitem(automatic, Clock, lambda: Clock())
+
+    async def view(clock: Clock) -> bool:
+        return clock.thread == threading.get_ident()
+
+    assert get(view).json() is True

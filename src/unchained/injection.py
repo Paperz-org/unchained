@@ -9,7 +9,7 @@ parses, validates and documents all of it, then the dependencies are called with
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache, wraps
 from inspect import Parameter
 from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
@@ -88,6 +88,7 @@ def _tree(call: Call) -> Generator[Call]:
         yield from _tree(dependency.call)
 
 
+@cache
 def _is(check: Callable[[Any], bool], call: Any) -> bool:
     """`check`, for functions and for objects with a `__call__`."""
     return check(call) or (not inspect.isclass(call) and check(call.__call__))
@@ -115,61 +116,74 @@ def as_async_context(call: Call, arguments: dict[str, Any]) -> Any:
     return asynccontextmanager(call)(**arguments) if _is_async(call) else _in_thread(call, arguments)
 
 
-def _given(call: Call, request: HttpRequest, parsed: dict[str, Any]) -> dict[str, Any]:
-    needs = _needs(call)
-    return {name: parsed[name] for name in needs.parsed if name in parsed} | dict.fromkeys(
-        needs.requests, as_request(request)
-    )
+@dataclass
+class _Asked:
+    """
+    A request being answered.
+
+    Not closures that call each other: those are a cycle, which keeps every request in
+    memory until the garbage collector runs.
+    """
+
+    view: Call
+    request: HttpRequest
+    parsed: dict[str, Any]
+    results: dict[Call, Any] = field(default_factory=dict)
+
+    def given(self, needs: Needs) -> dict[str, Any]:
+        return {name: self.parsed[name] for name in needs.parsed if name in self.parsed} | dict.fromkeys(
+            needs.requests, as_request(self.request)
+        )
+
+    def arguments(self, call: Call, stack: ExitStack) -> dict[str, Any]:
+        needs = _needs(call)
+        return self.given(needs) | {name: self.solve(need, stack) for name, need in needs.injected.items()}
+
+    def solve(self, need: Dependency, stack: ExitStack) -> Any:
+        if need.use_cache and need.call in self.results:
+            return self.results[need.call]
+        call = overrides.get(need.call, need.call)
+        if _is_async(call):
+            raise ConfigError(
+                f"{call} is async, but {self.view} and its dependencies are not: override with a sync function"
+            )
+        given = self.arguments(call, stack)
+        if _is(inspect.isgeneratorfunction, call):
+            result = stack.enter_context(contextmanager(call)(**given))
+        else:
+            result = call(**given)
+        return self.results.setdefault(need.call, result) if need.use_cache else result
+
+    async def aarguments(self, call: Call, stack: AsyncExitStack) -> dict[str, Any]:
+        needs = _needs(call)
+        return self.given(needs) | {name: await self.asolve(need, stack) for name, need in needs.injected.items()}
+
+    async def asolve(self, need: Dependency, stack: AsyncExitStack) -> Any:
+        if need.use_cache and need.call in self.results:
+            return self.results[need.call]
+        call = overrides.get(need.call, need.call)
+        given = await self.aarguments(call, stack)
+        if _is(inspect.isgeneratorfunction, call) or _is(inspect.isasyncgenfunction, call):
+            result = await stack.enter_async_context(as_async_context(call, given))
+        elif call in automatic.values():
+            result = call(**given)  # only reads an attribute: no need for a thread
+        else:
+            result = await _acall(call, given)
+        return self.results.setdefault(need.call, result) if need.use_cache else result
 
 
 @contextmanager
 def _resolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> Generator[dict[str, Any]]:
     """The arguments of `view`; its dependencies are closed on the way out."""
-    results: dict[Call, Any] = {}
-
-    def arguments(call: Call) -> dict[str, Any]:
-        return _given(call, request, parsed) | {name: solve(need) for name, need in _needs(call).injected.items()}
-
-    def solve(need: Dependency) -> Any:
-        if need.use_cache and need.call in results:
-            return results[need.call]
-        call = overrides.get(need.call, need.call)
-        if _is_async(call):
-            raise ConfigError(
-                f"{call} is async, but {view} and its dependencies are not: override with a sync function"
-            )
-        if _is(inspect.isgeneratorfunction, call):
-            result = stack.enter_context(contextmanager(call)(**arguments(call)))
-        else:
-            result = call(**arguments(call))
-        return results.setdefault(need.call, result) if need.use_cache else result
-
     with ExitStack() as stack:
-        yield arguments(view)
+        yield _Asked(view, request, parsed).arguments(view, stack)
 
 
 @asynccontextmanager
 async def _aresolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> AsyncGenerator[dict[str, Any]]:
     """`_resolved` when something is async; what is not runs in Django's sync thread."""
-    results: dict[Call, Any] = {}
-
-    async def arguments(call: Call) -> dict[str, Any]:
-        injected = _needs(call).injected
-        return _given(call, request, parsed) | {name: await solve(need) for name, need in injected.items()}
-
-    async def solve(need: Dependency) -> Any:
-        if need.use_cache and need.call in results:
-            return results[need.call]
-        call = overrides.get(need.call, need.call)
-        given = await arguments(call)
-        if _is(inspect.isgeneratorfunction, call) or _is(inspect.isasyncgenfunction, call):
-            result = await stack.enter_async_context(as_async_context(call, given))
-        else:
-            result = await _acall(call, given)
-        return results.setdefault(need.call, result) if need.use_cache else result
-
     async with AsyncExitStack() as stack:
-        yield await arguments(view)
+        yield await _Asked(view, request, parsed).aarguments(view, stack)
 
 
 def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
