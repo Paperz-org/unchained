@@ -9,6 +9,7 @@ with lent():
     from ninja.errors import HttpError, ValidationError
 
     from ._answering import answer_directly
+    from ._asking import ask_directly
     from ._reading import read_directly
     from .asyncdb import atomic, run_sync
     from .context import BaseState
@@ -18,6 +19,7 @@ with lent():
     from .routing import API, Router, paginate
     from .settings import UnchainedSettings
 
+ask_directly()
 read_directly()
 answer_directly()
 
