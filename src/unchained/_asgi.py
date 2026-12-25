@@ -13,7 +13,7 @@ from threading import RLock
 from types import FunctionType, SimpleNamespace
 from typing import Any
 
-from asgiref.sync import AsyncToSync, SyncToAsync, iscoroutinefunction, markcoroutinefunction, sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, markcoroutinefunction, sync_to_async
 from django.conf import settings
 from django.core import signals
 from django.core.cache import close_caches
@@ -235,7 +235,7 @@ class Handler(ASGIHandler):
 
     def make_view_atomic(self, view: Any) -> Any:
         atomic: Any = super().make_view_atomic(view)
-        worker = None if iscoroutinefunction(atomic) else _worker()
+        worker = None if base.iscoroutinefunction(atomic) else _worker()
         if worker is None:
             return atomic
 
