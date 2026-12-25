@@ -30,16 +30,18 @@ class DatabaseWrapper(Bridged, base.DatabaseWrapper):
 
         params = {**self.get_connection_params(), "autocommit": True}
         params["cursor_factory"] = CURSORS[params["cursor_factory"]]
-        connection = connect(dialect.dbapi, params)
         level = self.settings_dict["OPTIONS"].get("isolation_level")
         if level is not None:
             try:
-                connection.set_isolation_level(psycopg.IsolationLevel(level))
+                level = psycopg.IsolationLevel(level)
             except ValueError as error:
                 raise ImproperlyConfigured(
                     f"Invalid transaction isolation level {level} specified. "
                     "Use one of the psycopg.IsolationLevel values."
                 ) from error
+        connection = connect(dialect.dbapi, params)
+        if level is not None:
+            connection.set_isolation_level(level)
         return connection
 
     def _is_idle(self) -> bool:

@@ -182,7 +182,8 @@ async def test_the_options_of_the_connection_hold() -> None:
 
 
 @only_postgresql
-async def test_an_isolation_level_that_does_not_exist() -> None:
+async def test_an_isolation_level_that_does_not_exist(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("unchained.asyncdb.postgresql.driver.connect", None)  # nothing to leave open
     options = connections["other"].settings_dict["OPTIONS"]
     given = options["isolation_level"]
     options["isolation_level"] = 99
@@ -192,6 +193,23 @@ async def test_an_isolation_level_that_does_not_exist() -> None:
                 await asyncio.gather(*[Group.objects.using("other").acount() for _ in range(2)])
     finally:
         options["isolation_level"] = given
+
+
+@pytest.mark.skipif(ENGINE != "mysql", reason="aiomysql has no such step on its own")
+async def test_a_connection_cut_while_it_opens_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unchained.asyncdb.mysql.driver import _Real
+
+    async def cut(self: Any, *_: Any) -> None:
+        opened.append(self)
+        raise asyncio.CancelledError
+
+    opened: list[Any] = []
+    with monkeypatch.context() as patched:
+        patched.setattr(_Real, "query", cut)
+        with pytest.raises(asyncio.CancelledError):
+            await names()
+    assert [real.closed for real in opened] == [True]
+    assert await names() == []
 
 
 # transactions
@@ -461,17 +479,19 @@ async def test_async_to_sync_from_bridged_code() -> None:
     assert await run_sync(read) == ["a"]
 
 
-@only_postgresql
+@needs_driver
 async def test_connections_are_closed_at_the_end_of_the_loop() -> None:
-    def count() -> int:
+    def used() -> Any:
+        connection.close()  # nothing yet
         with connection.cursor() as cursor:
-            cursor.execute("select count(*) from pg_stat_activity where datname = current_database()")
-            return int(cursor.fetchone()[0])
+            cursor.execute(f"select {SLEEP.format(0.05)}")
+        return connection.connection
 
-    async def several() -> None:
-        await asyncio.gather(*[Group.objects.acount() for _ in range(4)])
-        assert await run_sync(count) > before
+    async def several() -> list[Any]:
+        found = await asyncio.gather(*[run_sync(used) for _ in range(4)])
+        assert not any(real.closed for real in found)
+        return found
 
-    before = await run_sync(count)
-    await asyncio.to_thread(lambda: asyncio.run(several()))
-    assert await run_sync(count) == before
+    found = await asyncio.to_thread(lambda: asyncio.run(several()))
+    assert len({id(real) for real in found}) == 4
+    assert all(real.closed for real in found)

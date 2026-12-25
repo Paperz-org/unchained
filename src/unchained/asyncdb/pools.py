@@ -50,9 +50,7 @@ async def _closing() -> AsyncGenerator[None]:
 
 async def close_pools() -> None:
     """Close the connections of the running event loop. Another query opens some again."""
-    pools = _pools.pop(asyncio.get_running_loop(), None)
-    if pools is None:
-        return
+    pools = _pools.pop(asyncio.get_running_loop(), _Pools())
     for stream in [*pools.streams]:
         await spawn(stream.end)
     for _, pool in pools.values():

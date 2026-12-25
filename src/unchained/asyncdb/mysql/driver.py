@@ -39,9 +39,13 @@ class _Real(aiomysql.Connection):  # type: ignore[misc]
 
 async def _connected(params: dict[str, Any]) -> _Real:
     connection = _Real(**params)
-    await connection._connect()
-    # the collation of the server, as with the drivers Django is made for: aiomysql picks an older one
-    await connection.query(f"SET NAMES {connection.charset}")
+    try:
+        await connection._connect()
+        # the collation of the server, as with the drivers Django is made for: aiomysql picks an older one
+        await connection.query(f"SET NAMES {connection.charset}")
+    except BaseException:  # a request can be cancelled here
+        connection.close()
+        raise
     return connection
 
 
