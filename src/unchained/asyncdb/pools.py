@@ -10,23 +10,36 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from .bridge import spawn, wait
 
 
-class _Pools(dict[Any, tuple[Any, AsyncAdaptedQueuePool]]):
+class Pool(AsyncAdaptedQueuePool):
+    """Once closed, it does not keep the connections that come back late."""
+
+    is_closed = False
+
+    def dispose(self) -> None:
+        self.is_closed = True
+        super().dispose()
+
+
+class _Pools(dict[Any, tuple[Any, Pool]]):
     end: AsyncGenerator[None]
 
     def __init__(self) -> None:
         super().__init__()
+        #: the readings that keep a connection between two queries
         self.streams: set[Any] = set()
+        #: the tasks that end some of them
+        self.ending: set[asyncio.Task[None]] = set()
 
 
 _pools: WeakKeyDictionary[asyncio.AbstractEventLoop, _Pools] = WeakKeyDictionary()
 
 
-def open_streams() -> set[Any]:
-    """The readings that keep a connection of this loop between two queries."""
-    return _pools[asyncio.get_running_loop()].streams
+def pools_in_use() -> _Pools:
+    """Those of the running loop, where a connection was taken."""
+    return _pools[asyncio.get_running_loop()]
 
 
-def pool_of(options: Any, make: Callable[[], AsyncAdaptedQueuePool]) -> AsyncAdaptedQueuePool:
+def pool_of(options: Any, make: Callable[[], Pool]) -> Pool:
     """That of a database, from bridged code. `options` is its part of the settings."""
     loop = asyncio.get_running_loop()
     if loop not in _pools:
@@ -51,6 +64,7 @@ async def _closing() -> AsyncGenerator[None]:
 async def close_pools() -> None:
     """Close the connections of the running event loop. Another query opens some again."""
     pools = _pools.pop(asyncio.get_running_loop(), _Pools())
+    await asyncio.gather(*pools.ending, return_exceptions=True)
     for stream in [*pools.streams]:
         await spawn(stream.end)
     for _, pool in pools.values():

@@ -3,10 +3,9 @@
 from typing import Any
 
 from django.db.backends.base.base import BaseDatabaseWrapper
-from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .bridge import bridged
-from .pools import pool_of
+from .pools import Pool, pool_of
 from .scopes import open_scope
 
 
@@ -53,11 +52,11 @@ class Bridged(BaseDatabaseWrapper):
     def is_reusable(self) -> bool:
         return self.connection is None and not self.in_atomic_block and not self.closed_in_transaction
 
-    def _make_pool(self) -> AsyncAdaptedQueuePool:
+    def _make_pool(self) -> Pool:
         given = self.settings_dict["OPTIONS"].get("pool")
         options = given if isinstance(given, dict) else {}
         dialect = self._dialect()
-        return AsyncAdaptedQueuePool(
+        return Pool(
             lambda: self._connect(dialect),
             dialect=dialect,
             pool_size=options.get("max_size", 20),
@@ -71,7 +70,8 @@ class Bridged(BaseDatabaseWrapper):
 
     @bridged
     def _acquire(self) -> Any:
-        self._entry = pool_of(self.settings_dict, self._make_pool).connect()
+        self._pool = pool_of(self.settings_dict, self._make_pool)
+        self._entry = self._pool.connect()
         return self._entry.dbapi_connection
 
     def close_if_health_check_failed(self) -> None:
@@ -97,11 +97,11 @@ class Bridged(BaseDatabaseWrapper):
     def _release(self) -> None:
         if self.connection is None:
             return
-        is_clean = not self.is_broken and self._is_idle()
+        is_clean = not self.is_broken and not self._pool.is_closed and self._is_idle()
         self.connection = None
         self.is_broken = False
         if is_clean:
             self._entry.close()
         else:
-            # cut in the middle of something: another request must not get it
+            # cut in the middle of something: another request must not get it, or nobody is there to close it
             self._entry.invalidate()

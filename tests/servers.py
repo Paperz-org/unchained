@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -31,9 +32,17 @@ def environment(**extra: str) -> dict[str, str]:
 
 
 def run(*command: str, cwd: Path, **extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command, cwd=cwd, env=environment(**extra), capture_output=True, text=True, timeout=60, check=False
-    )
+    env = environment(PYTHONFAULTHANDLER="1", **extra)
+    with subprocess.Popen(
+        command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    ) as process:
+        try:
+            output, errors = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired as error:
+            process.send_signal(signal.SIGABRT)  # Python then says where each thread is
+            error.add_note("\n".join(process.communicate()))
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
 def ok(*command: str, cwd: Path, **extra: str) -> str:

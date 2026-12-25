@@ -495,3 +495,30 @@ async def test_connections_are_closed_at_the_end_of_the_loop() -> None:
     found = await asyncio.to_thread(lambda: asyncio.run(several()))
     assert len({id(real) for real in found}) == 4
     assert all(real.closed for real in found)
+
+
+@only_postgresql
+async def test_a_reading_that_stops_with_the_loop_leaves_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    from psycopg import AsyncConnection
+
+    opened: list[Any] = []
+    connect = AsyncConnection.connect
+
+    async def noted(**options: Any) -> Any:
+        opened.append(await connect(**options))
+        return opened[-1]
+
+    async def stop(turns: int) -> None:
+        async def read() -> None:
+            async for _group in Group.objects.aiterator(chunk_size=20):
+                break
+
+        await asyncio.gather(*[read() for _ in range(3)])
+        for _ in range(turns):  # the loop ends at any moment of the clean-up
+            await asyncio.sleep(0)
+
+    await fill(60)
+    monkeypatch.setattr(AsyncConnection, "connect", noted)
+    for turns in range(25):
+        await asyncio.to_thread(asyncio.run, stop(turns))
+        assert all(real.closed for real in opened), turns

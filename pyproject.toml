@@ -134,7 +134,6 @@ pythonpath = ["."]
 addopts = "-n 3"
 
 [tool.coverage.run]
-concurrency = ["greenlet", "thread"]
 source = ["unchained"]
 branch = true
 patch = ["subprocess"]

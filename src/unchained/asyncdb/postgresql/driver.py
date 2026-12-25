@@ -15,12 +15,11 @@ from sqlalchemy.dialects.postgresql.psycopg import (
 )
 
 from ..bridge import is_bridged, spawn, wait
-from ..pools import open_streams
+from ..pools import pools_in_use
 from ..wrapper import Proxy
 
 Dialect = PGDialectAsync_psycopg
 CURSORS: dict[Any, Any] = {base.Cursor: AsyncClientCursor, base.ServerBindingCursor: AsyncCursor}
-_background: set[asyncio.Task[None]] = set()
 
 
 class _Copy:
@@ -70,8 +69,8 @@ class Stream(Proxy, AsyncAdapt_psycopg_ss_cursor):
         self.loop = asyncio.get_running_loop()
         super().__init__(wrapper.connection, name)
         wrapper.is_streaming = True
-        self.open_streams = open_streams()
-        self.open_streams.add(self)
+        self.pools = pools_in_use()
+        self.pools.streams.add(self)
 
     def _make_new_cursor(self, connection: Any) -> Any:
         options = {"name": self.name, "scrollable": False, "withhold": connection.autocommit}
@@ -90,13 +89,13 @@ class Stream(Proxy, AsyncAdapt_psycopg_ss_cursor):
 
     def _end_later(self) -> None:
         task = self.loop.create_task(spawn(self.end))
-        _background.add(task)
-        task.add_done_callback(_background.discard)
+        self.pools.ending.add(task)
+        task.add_done_callback(self.pools.ending.discard)
 
     def end(self) -> None:
-        if self not in self.open_streams:
+        if self not in self.pools.streams:
             return
-        self.open_streams.remove(self)
+        self.pools.streams.remove(self)
         self.wrapper.is_streaming = False
         try:
             super().close()
