@@ -5,7 +5,7 @@ from pathlib import Path
 from tests.servers import probe, run, serving, write
 
 APP = """
-    from unchained import AppDependency, SettingsDependency, Unchained, UnchainedSettings
+    from unchained import Unchained, UnchainedSettings
 
     class Settings(UnchainedSettings):
         api_key: str = "none"
@@ -15,7 +15,7 @@ APP = """
     app = Unchained(settings=Settings())
 
     @app.get("/")
-    def view(settings: SettingsDependency[Settings], same: AppDependency) -> list[object]:
+    def view(settings: Settings, same: Unchained) -> list[object]:
         return [settings.api_key, settings.limits, settings.django.TIME_ZONE, same.settings is settings]
     """
 ASK = """
@@ -28,6 +28,39 @@ ASK = """
 def test_defaults(tmp_path: Path) -> None:
     write(tmp_path, APP)
     assert probe(tmp_path, ASK) == ["none", {}, "UTC", True]
+
+
+def test_the_app_settings_and_state_by_type_down_to_the_dependencies(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        """
+        from typing import Annotated
+        from unchained import BaseState, Depends, Unchained, UnchainedSettings
+
+        class Settings(UnchainedSettings):
+            name: str = "shop"
+
+        class State(BaseState):
+            count: int = 3
+
+        app = Unchained(settings=Settings(), state=State())
+
+        def below(settings: UnchainedSettings, state: State, any_name: Unchained[State, Settings]) -> list[object]:
+            return [settings is app.settings, state is app.state, any_name is app]
+
+        @app.get("/")
+        async def view(found: Annotated[list[object], Depends(below)], s: Settings, base: BaseState) -> list[object]:
+            return [*found, s.name, base is app.state]
+        """,
+    )
+    ask = """
+        import asyncio
+        from main import app
+        from unchained.testing import TestAsyncClient
+        schema = app.api.get_openapi_schema(path_prefix="")["paths"]["/"]["get"]
+        result = asyncio.run(TestAsyncClient(app.api).get("/")).json(), schema["parameters"], "requestBody" in schema
+        """
+    assert probe(tmp_path, ask) == [[True, True, True, "shop", True], [], False]
 
 
 def test_from_the_environment(tmp_path: Path) -> None:
@@ -117,7 +150,7 @@ def test_a_class_that_replaces_the_defaults(tmp_path: Path) -> None:
 
 
 STATE = """
-    from unchained import BaseState, StateDependency, Unchained
+    from unchained import BaseState, Unchained
 
     class State(BaseState):
         count: int = 0
@@ -125,7 +158,7 @@ STATE = """
     {}
 
     @app.get("/")
-    async def view(state: StateDependency[State]) -> int:
+    async def view(state: State) -> int:
         state.count += 1
         return state.count
     """

@@ -13,7 +13,7 @@ from unchained import Depends, Header, HttpError, Request, Unchained
 app = Unchained()
 
 
-def current_user(authorization: Header[str]) -> str:
+def current_user(authorization: Annotated[str, Header()]) -> str:
     if not authorization.startswith("Bearer "):
         raise HttpError(401, "Who are you?")
     return authorization.removeprefix("Bearer ")
@@ -76,7 +76,48 @@ $ curl localhost:8000/api/
 "saved together, or not at all"
 ```
 
-## Ready-made dependencies
+## What needs no `Depends`
 
-`AppDependency`, `StateDependency` and `SettingsDependency` give the app, its state and its settings. See
-[Settings, state and lifespan](app.md).
+These are recognised by their type, in views and in dependencies:
+
+| Parameter | What it gets |
+| --- | --- |
+| `request: Request` | The request. `request.query_params()` is everything after the `?` |
+| `app: Unchained` | The app |
+| `state: MyState` | `app.state`, see [Settings, state and lifespan](app.md) |
+| `settings: MySettings` | `app.settings` |
+
+## Read from the request
+
+```python title="main.py"
+from typing import Annotated
+
+from unchained import Header, QueryParams, Request, Schema, Unchained
+
+app = Unchained()
+
+
+class Page(Schema):
+    size: int = 10
+    tags: list[str] = []
+
+
+@app.get("/")
+def view(
+    request: Request,
+    page: Annotated[Page, QueryParams()],
+    token: Annotated[str | None, Header("X-Token", required=False)],
+    q: str = "",
+) -> dict[str, object]:
+    return {"q": q, "size": page.size, "tags": page.tags, "token": token, "all": len(request.query_params())}
+```
+
+```console
+$ curl "localhost:8000/api/?q=tea&size=5&tags=a&tags=b" -H "X-Token: abc"
+{"q": "tea", "size": 5, "tags": ["a", "b"], "token": "abc", "all": 3}
+$ curl localhost:8000/api/
+{"q": "", "size": 10, "tags": [], "token": null, "all": 0}
+```
+
+A plain parameter such as `q` is a query parameter, or a path parameter if the path names it. A header is
+called like its parameter (`x_token` for `X-Token`) unless you give its name.

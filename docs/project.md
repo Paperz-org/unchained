@@ -28,8 +28,12 @@ $ curl localhost:8000/api/books/
 ```
 
 `unchained migrations create` covers their models too, once they have a `migrations` folder. HTML pages are
-written with `@app.route("/")`, and the admin is at `/admin/`, with the
-[Jazzmin](https://github.com/farridav/django-jazzmin) theme.
+written with `@app.route("/")`.
+
+The admin is at `/admin/`, with the [Jazzmin](https://github.com/farridav/django-jazzmin) theme. Your models are
+added with `@app.admin`; those of an app with `app.admin.register(Model)`, and removed with `app.admin.unregister(Model)`.
+
+Import the models of an app below `app = Unchained(...)`: Django needs its settings first.
 
 Import from `unchained` rather than `ninja` in the file: ninja can't be imported before there is an app, and
 import sorters put it first. `HttpError` and the other everyday names are there, and authentication is in

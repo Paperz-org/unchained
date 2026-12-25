@@ -1,12 +1,14 @@
 # Settings, state and lifespan
 
+A view or a dependency gets the settings, the state or the app by asking for its type. No `Depends` needed.
+
 ## Settings
 
 Subclass `UnchainedSettings`. Fields are read from `UNCHAINED_*` variables, then from `.env`, and checked when
 the app starts.
 
 ```python title="main.py"
-from unchained import SettingsDependency, Unchained, UnchainedSettings
+from unchained import Unchained, UnchainedSettings
 
 
 class Settings(UnchainedSettings):
@@ -19,7 +21,7 @@ app = Unchained(settings=Settings())
 
 
 @app.get("/settings")
-def view(settings: SettingsDependency[Settings]) -> dict[str, object]:
+def view(settings: Settings) -> dict[str, object]:
     return {
         "key": settings.payment_key,
         "limits": settings.limits,
@@ -65,7 +67,7 @@ request, and what follows its `yield` runs when the server stops.
 ```python title="main.py"
 from collections.abc import AsyncGenerator
 
-from unchained import BaseState, StateDependency, Unchained
+from unchained import BaseState, Unchained
 
 
 class State(BaseState):
@@ -82,7 +84,7 @@ async def lifespan() -> AsyncGenerator[None]:
 
 
 @app.get("/")
-def view(state: StateDependency[State]) -> str:
+def view(state: State) -> str:
     return state.model
 ```
 

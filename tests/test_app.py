@@ -143,6 +143,38 @@ def test_the_admin_the_theme_and_the_docs_page(tmp_path: Path) -> None:
     assert probe(tmp_path, look) == [False, True]
 
 
+def test_the_admin_of_models_from_elsewhere(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        """
+        from django.db import models
+        from unchained import Unchained
+
+        app = Unchained()
+
+        from django.contrib.auth.models import Group, Permission
+        from django.contrib.sessions.models import Session
+
+        @app.admin(list_display=["name"])
+        class A(models.Model):
+            name = models.TextField()
+
+        @app.admin
+        class B(models.Model): ...
+
+        app.admin.register([Permission, Session], search_fields=["pk"])
+        app.admin.unregister(Group)
+        """,
+    )
+    look = """
+        from main import A, app
+        from django.contrib import admin
+        names = {model.__name__ for model in admin.site._registry}
+        result = [sorted(names), admin.site._registry[A].list_display, len(app.admin.get_urls()) > 5]
+        """
+    assert probe(tmp_path, look) == [["A", "B", "Permission", "Session", "User"], ["name"], True]
+
+
 def test_production_needs_a_secret_key(tmp_path: Path) -> None:
     write(tmp_path, "from unchained import Unchained\napp = Unchained()\n")
     refused = run(UNCHAINED, "serve", cwd=tmp_path, DJANGO_SECRET_KEY="not-a-secret")

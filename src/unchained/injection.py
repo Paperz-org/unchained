@@ -18,8 +18,13 @@ from asgiref.sync import sync_to_async
 from django.http import HttpRequest
 from ninja.errors import ConfigError
 
+from .request import as_request
+
 Call = Callable[..., Any]
 View = TypeVar("View", bound=Call)
+
+#: Types whose parameters are filled without `Depends`: the app, its state, its settings.
+automatic: dict[type, Call] = {}
 
 #: What `unchained.testing.override` replaces.
 overrides: dict[Call, Call] = {}
@@ -60,8 +65,12 @@ def _needs(call: Call) -> Needs:
         kind = get_args(param.annotation)[0] if get_origin(param.annotation) is Annotated else param.annotation
         marks = (*getattr(param.annotation, "__metadata__", ()), param.default)
         dependency = next((mark for mark in marks if isinstance(mark, Dependency)), None)
+        plain = get_origin(kind) or kind  # `Unchained[State, Settings]` is an Unchained
+        known = [call for base, call in automatic.items() if isinstance(plain, type) and issubclass(plain, base)]
         if dependency:
             needs.injected[name] = replace(dependency, call=kind) if dependency.call is _missing else dependency
+        elif known:
+            needs.injected[name] = Dependency(known[0])
         elif name == "request" or (isinstance(kind, type) and issubclass(kind, HttpRequest)):
             needs.requests.append(name)
         elif param.kind not in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
@@ -104,7 +113,9 @@ def as_async_context(call: Call, arguments: dict[str, Any]) -> Any:
 
 def _given(call: Call, request: HttpRequest, parsed: dict[str, Any]) -> dict[str, Any]:
     needs = _needs(call)
-    return {name: parsed[name] for name in needs.parsed if name in parsed} | dict.fromkeys(needs.requests, request)
+    return {name: parsed[name] for name in needs.parsed if name in parsed} | dict.fromkeys(
+        needs.requests, as_request(request)
+    )
 
 
 @contextmanager

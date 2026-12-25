@@ -34,7 +34,7 @@ class Todo(models.Model):
 app.crud(Todo)
 
 
-def current_user(x_user: Header[str] = "nobody") -> str:
+def current_user(x_user: Annotated[str, Header()] = "nobody") -> str:
     return x_user
 
 

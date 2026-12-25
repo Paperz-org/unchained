@@ -9,6 +9,8 @@ and missing relations are answered with a 422 that names the field. Deleting som
 ## Choose what is reachable
 
 ```python title="main.py"
+from typing import Annotated
+
 from django.db import models
 from django.db.models import QuerySet
 
@@ -23,7 +25,7 @@ class Note(models.Model):
     score = models.IntegerField(default=0)
 
 
-def my_notes(x_user: Header[str]) -> QuerySet[Note]:
+def my_notes(x_user: Annotated[str, Header()]) -> QuerySet[Note]:
     return Note.objects.filter(owner=x_user)
 
 

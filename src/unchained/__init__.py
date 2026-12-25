@@ -5,26 +5,13 @@ from typing import TYPE_CHECKING, Any
 from ._settings import lent
 
 with lent():
-    from django.http import HttpRequest as Request
-    from ninja import (
-        Body,
-        Cookie,
-        Field,
-        File,
-        FilterSchema,
-        Form,
-        Header,
-        ModelSchema,
-        Path,
-        Query,
-        Schema,
-        Status,
-        UploadedFile,
-    )
+    from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
     from ninja.errors import HttpError
 
-    from .context import AppDependency, BaseState, SettingsDependency, StateDependency
+    from .context import BaseState
     from .injection import Depends
+    from .params import Body, Cookie, File, Form, Header, Path, Query, QueryParams
+    from .request import Request
     from .routing import API, Router, paginate
     from .settings import UnchainedSettings
 
@@ -43,7 +30,6 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "API",
-    "AppDependency",
     "BaseState",
     "Body",
     "Cookie",
@@ -57,11 +43,10 @@ __all__ = [
     "ModelSchema",
     "Path",
     "Query",
+    "QueryParams",
     "Request",
     "Router",
     "Schema",
-    "SettingsDependency",
-    "StateDependency",
     "Status",
     "Unchained",
     "UnchainedSettings",

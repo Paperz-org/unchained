@@ -5,11 +5,14 @@ from typing import Annotated, Any
 import ninja
 import pytest
 from django.contrib.auth.models import Group
+from django.core.handlers.asgi import ASGIRequest
+from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpRequest, HttpResponse
+from django.test import AsyncRequestFactory, RequestFactory
 from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 
-from unchained import API, Depends, Header, Query, Request, Router, Schema, StateDependency, paginate
+from unchained import API, BaseState, Depends, Field, Header, Query, QueryParams, Request, Router, Schema, paginate
 from unchained.injection import injectable
 from unchained.testing import TestAsyncClient, TestClient, override
 
@@ -401,8 +404,55 @@ def test_override_with_the_right_kind() -> None:
             get(view)
 
 
+def test_the_former_import_paths() -> None:
+    from unchained import dependencies
+    from unchained.dependencies import header, query_params
+
+    assert dependencies.Header is header.Header is Header
+    assert dependencies.QueryParams is query_params.QueryParams is QueryParams
+
+
+def test_headers() -> None:
+    def view(
+        x_one: Annotated[str, Header()],
+        two: Annotated[int, Header("X-Two")],
+        three: Annotated[str | None, Header("X-Three", required=False)],
+        four: Annotated[str, Header("X-Four")] = "4",
+    ) -> list[Any]:
+        return [x_one, two, three, four]
+
+    assert get(view, headers={"X-One": "1", "X-Two": "2"}).json() == ["1", 2, None, "4"]
+    assert [error["loc"] for error in get(view).json()["detail"]] == [["header", "x_one"], ["header", "X-Two"]]
+
+
+def test_query_parameters() -> None:
+    class Page(Schema):
+        size: int = 10
+        tags: list[str] = Field(default_factory=list)
+
+    def view(
+        request: Request,
+        page: Annotated[Page, QueryParams()],
+        ids: Annotated[list[int], QueryParams("id")],
+        other: Annotated[int | None, QueryParams(required=False)],
+    ) -> list[Any]:
+        return [page.size, page.tags, ids, other, request.query_params().getlist("id")]
+
+    assert get(view, "/?size=5&tags=a&tags=b&id=1&id=2").json() == [5, ["a", "b"], [1, 2], None, ["1", "2"]]
+
+
+@pytest.mark.parametrize("kind", [WSGIRequest, ASGIRequest])
+def test_the_request_stays_the_one_of_django(kind: type[HttpRequest]) -> None:
+    factory = RequestFactory() if kind is WSGIRequest else AsyncRequestFactory()
+
+    def view(request: Request) -> Any:
+        return [request.query_params()["q"], isinstance(request, Request), isinstance(request, kind)]
+
+    assert injectable(view)(factory.post("/?q=1", {"q": "in the body"})) == ["1", True, True]
+
+
 def test_the_app_has_to_exist() -> None:
-    def view(state: StateDependency) -> None: ...
+    def view(state: BaseState) -> None: ...
 
     with pytest.raises(ConfigError, match="There is no app"):
         get(view)

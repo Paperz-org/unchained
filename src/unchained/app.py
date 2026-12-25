@@ -10,8 +10,9 @@ from django.core.exceptions import ImproperlyConfigured
 from . import context
 from ._nanodjango import Django
 from ._settings import read_again
+from .admin import UnchainedAdmin
 from .context import BaseState, SettingsT, StateT
-from .injection import View
+from .injection import View, automatic
 from .lifespan import Lifespan, LifespanFunction, Message, Receive, Send
 from .routing import API, Routes
 from .settings import load
@@ -27,6 +28,7 @@ class Unchained(Routes, Django, Generic[StateT, SettingsT]):
     the API, there are pages with `@app.route`, the admin with `@app.admin`, `app.render`, templates...
     """
 
+    admin: UnchainedAdmin
     _api: API
     _application: Any = None
     _lifespan: LifespanFunction | None = None
@@ -37,6 +39,7 @@ class Unchained(Routes, Django, Generic[StateT, SettingsT]):
         self,
         *,
         api: API | None = None,
+        admin: UnchainedAdmin | None = None,
         state: StateT | None = None,
         settings: SettingsT | None = None,
         lifespan: LifespanFunction | None = None,
@@ -53,6 +56,7 @@ class Unchained(Routes, Django, Generic[StateT, SettingsT]):
         read_again()
 
         self._api = api or API(**api_options)
+        self.admin = admin or UnchainedAdmin()
         self.settings = own
         self.state = shared
         context._apps.append(self)
@@ -111,3 +115,6 @@ class Unchained(Routes, Django, Generic[StateT, SettingsT]):
         return self._application(environ, start_response)
 
     __call__ = wsgi
+
+
+automatic[Unchained] = context.get_app

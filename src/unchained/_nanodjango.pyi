@@ -1,13 +1,10 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypeVar, overload
+from typing import Any
 
-from django.db.models import Model
 from django.http import HttpRequest, HttpResponse
 
 from .injection import View
-
-_M = TypeVar("_M", bound=type[Model])
 
 class _Decorate:
     def __call__(self, view: View, /) -> View: ...
@@ -25,10 +22,6 @@ class Django:
     ) -> _Decorate: ...
     def path(self, pattern: str, include: Any = None, *, name: str | None = None, **options: Any) -> _Decorate: ...
     def re_path(self, pattern: str, include: Any = None, *, name: str | None = None, **options: Any) -> _Decorate: ...
-    @overload
-    def admin(self, model: _M) -> _M: ...
-    @overload
-    def admin(self, model: None = None, **options: Any) -> Callable[[_M], _M]: ...
     def render(
         self,
         request: HttpRequest,

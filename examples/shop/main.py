@@ -7,7 +7,7 @@ from django.db import models, transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 
-from unchained import BaseState, Depends, Header, HttpError, Router, Schema, StateDependency, Unchained, paginate
+from unchained import BaseState, Depends, Header, HttpError, Router, Schema, Unchained, paginate
 
 
 class Shared(BaseState):
@@ -57,7 +57,7 @@ def one_transaction() -> Generator[None]:
         yield
 
 
-def current_customer(x_token: Header[str]) -> Customer:
+def current_customer(x_token: Annotated[str, Header()]) -> Customer:
     customer = Customer.objects.filter(token=x_token).first()
     if customer is None:
         raise HttpError(401, "Who are you?")
@@ -95,7 +95,7 @@ prices = Router(tags=["prices"])
 
 
 @prices.get("/{product_id}")
-async def price(product_id: int, state: StateDependency[Shared], double: bool = False) -> dict[str, str]:
+async def price(product_id: int, state: Shared, double: bool = False) -> dict[str, str]:
     product = await Product.objects.aget(id=product_id)
     # twice the price, for two
     return {"price": f"{product.price * (2 if double else 1)} {state.currency}"}
