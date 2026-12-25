@@ -1,5 +1,93 @@
-"""The parts of nanodjango used here. It has no types: they are declared in the stub."""
+"""
+nanodjango, without its limit of one app per process.
 
-from nanodjango import Django
+Django has one set of settings, models and admin per process: the first app sets it up, the
+next ones share it. Each has its own urls. nanodjango has no types: see the stub.
+"""
 
-__all__ = ["Django"]
+from contextlib import contextmanager
+from threading import RLock
+from types import ModuleType
+
+import nanodjango
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from nanodjango import app as internals
+from nanodjango import app_meta
+
+_lock = RLock()
+_missing = object()
+
+
+class Django(nanodjango.Django):
+    _first = None
+
+    def __init__(self, asked, **django):
+        type(self)._instantiated = False  # let the next one in
+        first = Django._first
+        if first is None:
+            super().__init__(**django)
+            self._asked = asked
+            self._urls = internals.urlpatterns
+            Django._first = self
+            return
+
+        app_meta._app_module = first.app_module
+        for name, value in asked.items():
+            if first._asked.get(name, _missing) != value and getattr(settings, name, _missing) != value:
+                raise ImproperlyConfigured(f"{name}: Django's settings are shared, give them to the first app")
+        for name in ("app_name", "app_module", "app_path", "pm", "_settings", "_templates", "_templatetag"):
+            setattr(self, name, getattr(first, name))
+        self._routes = {}
+        self._prepared = False
+        self._urls = []
+
+    @contextmanager
+    def _own_urls(self):
+        """nanodjango adds the urls to a global: ours, in here."""
+        with _lock:
+            before, internals.urlpatterns = internals.urlpatterns, self._urls
+            try:
+                yield
+            finally:
+                internals.urlpatterns = before
+
+    def route(self, pattern, include=None, **options):  # pyright: ignore[reportIncompatibleMethodOverride]
+        with self._own_urls():
+            register = super().route(pattern, include, **options)
+
+        def decorate(view):
+            with self._own_urls():
+                return register(view)
+
+        return decorate
+
+    def _prepare(self, is_prod=False):
+        with self._own_urls():
+            # removed by the first app that is prepared, when there are no models
+            settings.MIGRATION_MODULES.setdefault(self.app_name, f"{self.app_name}.migrations")
+            super()._prepare(is_prod)
+
+    def mark_async(self):
+        # not on the class, which the other apps share
+        self._has_async_view = True
+
+    @property
+    def has_async(self):
+        # Django's own server only knows the urls of the first app
+        return self is not Django._first or super().has_async
+
+    def _handler(self, handler):
+        """Django's handler, answering with the urls of this app."""
+        if self is not Django._first:
+            urls = ModuleType("urls")
+            vars(urls)["urlpatterns"] = self._urls
+            kind = handler.request_class
+
+            def request(*args):
+                made = kind(*args)
+                made.urlconf = urls
+                return made
+
+            handler.request_class = request
+        return handler

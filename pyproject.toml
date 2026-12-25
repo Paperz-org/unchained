@@ -45,6 +45,7 @@ dev = [
     "pytest-xdist>=3.6",
     "ruff>=0.11.2",
     "ty>=0.0.1a13",
+    "pytest-asyncio>=1",
 ]
 doc = [
     "mkdocs==1.6.1",
@@ -61,6 +62,8 @@ doc = [
 [tool.mypy]
 strict = true
 files = ["src/unchained", "tests", "examples"]
+# the tests from before the rewrite
+exclude = ["^tests/(functional|integration|unit|utils)/"]
 
 [[tool.mypy.overrides]]
 module = "nanodjango.*"
@@ -73,6 +76,8 @@ venv = ".venv"
 
 [tool.ruff]
 line-length = 120
+# the tests from before the rewrite, kept as they were
+extend-exclude = ["tests/functional", "tests/integration", "tests/unit", "tests/utils"]
 
 [tool.ruff.lint]
 extend-select = ["I", "UP", "B"]
@@ -83,6 +88,7 @@ extend-select = ["I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = ["."]
 addopts = "-n 3"

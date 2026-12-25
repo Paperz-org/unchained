@@ -111,6 +111,11 @@ def _from_module(path: str) -> tuple[UnchainedSettings, dict[str, Any]]:
     return settings, django
 
 
+def in_capitals(settings: UnchainedSettings) -> dict[str, Any]:
+    """The fields meant for Django."""
+    return {name: getattr(settings, name) for name in type(settings).model_fields if name.isupper()}
+
+
 def load(settings: UnchainedSettings | None, given: dict[str, Any]) -> tuple[UnchainedSettings, dict[str, Any]]:
     """The settings of the app, and those for Django: `given` in the code wins over the rest."""
     django: dict[str, Any] = {}
@@ -119,8 +124,7 @@ def load(settings: UnchainedSettings | None, given: dict[str, Any]) -> tuple[Unc
         module = os.environ.get("UNCHAINED_SETTINGS_MODULE") or getattr(settings, "settings_module", None)
         if module:
             settings, django = _from_module(module)
-    fields = {name: getattr(settings, name) for name in type(settings).model_fields if name.isupper()}
-    django = {**DEFAULTS, **django, **fields, **given}
+    django = {**DEFAULTS, **django, **in_capitals(settings), **given}
     django["INSTALLED_APPS"] = partial(_with_theme, django.get("INSTALLED_APPS"))
     return settings, django
 

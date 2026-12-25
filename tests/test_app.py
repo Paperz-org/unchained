@@ -37,7 +37,7 @@ def test_the_settings_of_the_app_reach_ninja(tmp_path: Path) -> None:
         from main import app
         from django.conf import settings
         from unchained.testing import TestClient
-        result = [TestClient(app.api).get("/").json(), settings.TIME_ZONE]
+        result = [TestClient(app).get("/").json(), settings.TIME_ZONE]
         """,
     ) == [{"items": [1, 2], "count": 3}, "Europe/Paris"]
 
@@ -67,14 +67,14 @@ def test_authentication_from_unchained(tmp_path: Path) -> None:
     write(
         tmp_path,
         """
-        from unchained import API, Unchained
+        from unchained import Unchained
         from unchained.security import HttpBearer
 
         class Token(HttpBearer):
             def authenticate(self, request, token):
                 return token == "secret"
 
-        app = Unchained(api=API(auth=Token()))
+        app = Unchained(auth=Token())
 
         @app.get("/")
         def view() -> int:
@@ -84,7 +84,7 @@ def test_authentication_from_unchained(tmp_path: Path) -> None:
     ask = """
         from main import app
         from unchained.testing import TestClient
-        get = TestClient(app.api).get
+        get = TestClient(app).get
         result = [get("/", headers={"Authorization": f"Bearer {token}"}).status_code for token in ("secret", "?")]
     """
     assert probe(tmp_path, ask) == [200, 401]
@@ -94,11 +94,11 @@ def test_session_authentication_with_a_renamed_cookie(tmp_path: Path) -> None:
     write(
         tmp_path,
         """
-        from unchained import API, Request, Unchained
+        from unchained import Request, Unchained
         from unchained.security import django_auth
 
         app = Unchained(
-            api=API(auth=django_auth), SESSION_COOKIE_NAME="mine", ALLOWED_HOSTS=["*"],
+            auth=django_auth, SESSION_COOKIE_NAME="mine", ALLOWED_HOSTS=["*"],
             SESSION_ENGINE="django.contrib.sessions.backends.signed_cookies", ADMIN_URL="admin/",
         )
 
@@ -121,10 +121,7 @@ def test_session_authentication_with_a_renamed_cookie(tmp_path: Path) -> None:
 
 def test_options_of_the_api(tmp_path: Path) -> None:
     write(tmp_path, 'from unchained import Unchained\napp = Unchained(title="Shop", version="2")')
-    assert probe(tmp_path, "from main import app; result = [app.api.title, app.api.version]") == ["Shop", "2"]
-
-    write(tmp_path, 'from unchained import API, Unchained\napp = Unchained(api=API(), title="Shop")')
-    assert "Give title to your API" in run("python", "-c", "import main", cwd=tmp_path).stderr
+    assert probe(tmp_path, "from main import app; result = [app.title, app.version]") == ["Shop", "2"]
 
 
 def test_the_admin_the_theme_and_the_docs_page(tmp_path: Path) -> None:
@@ -262,7 +259,7 @@ def test_pytest_with_a_single_file(tmp_path: Path) -> None:
 
         @pytest.mark.django_db
         def test_things():
-            assert TestClient(app.api).post("/things/", json={"name": "a"}).status_code == 201
+            assert TestClient(app).post("/things/", json={"name": "a"}).status_code == 201
             assert Thing.objects.get().name == "a"
         """,
         "test_things.py",

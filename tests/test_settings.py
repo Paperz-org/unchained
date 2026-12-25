@@ -21,7 +21,7 @@ APP = """
 ASK = """
     from main import app
     from unchained.testing import TestClient
-    result = TestClient(app.api).get("/").json()
+    result = TestClient(app).get("/").json()
     """
 
 
@@ -57,8 +57,8 @@ def test_the_app_settings_and_state_by_type_down_to_the_dependencies(tmp_path: P
         import asyncio
         from main import app
         from unchained.testing import TestAsyncClient
-        schema = app.api.get_openapi_schema(path_prefix="")["paths"]["/"]["get"]
-        result = asyncio.run(TestAsyncClient(app.api).get("/")).json(), schema["parameters"], "requestBody" in schema
+        schema = app.get_openapi_schema(path_prefix="")["paths"]["/"]["get"]
+        result = asyncio.run(TestAsyncClient(app).get("/")).json(), schema["parameters"], "requestBody" in schema
         """
     assert probe(tmp_path, ask) == [[True, True, True, "shop", True], [], False]
 

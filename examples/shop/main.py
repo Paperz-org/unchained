@@ -107,7 +107,7 @@ app.include_router("reviews.api.router", "/reviews")
 
 @app.exception_handler(Product.DoesNotExist)
 def no_product(request: HttpRequest, error: Exception) -> object:
-    return app.api.create_response(request, {"detail": "No such product"}, status=404)
+    return app.create_response(request, {"detail": "No such product"}, status=404)
 
 
 @app.route("/")

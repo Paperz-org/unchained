@@ -1,4 +1,4 @@
-"""Test an API without a server: `TestClient(app.api)`."""
+"""Test an API without a server: `TestClient(app)`."""
 
 from collections.abc import Generator
 from contextlib import contextmanager
