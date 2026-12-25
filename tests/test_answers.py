@@ -112,8 +112,54 @@ class Nested(Schema):
     author: Author_
 
 
-SHORT = [Native, Dated, Loose, Written, Whole, Computed, Checked, Renamed, WrittenDate, WholeDate, ComputedDate]
-LONG: list[Any] = [Nested]
+class Tagged(Schema):
+    title: str
+    author: Author_
+    tags: list[Author_]  # the same schema twice
+
+
+class Shelf(Schema):
+    name: str
+    book_set: list[Native]
+
+
+class Around(Schema):
+    author: Shelf | None = None
+    tags: list[Author_] | None = None
+
+
+class Upper(Schema):
+    name: str
+
+    @staticmethod
+    def resolve_name(author: Any) -> str:
+        return str(author.name).upper()
+
+
+class Deep(Schema):
+    author: Upper
+    title: str
+
+
+class Text(Schema):
+    pk: Any
+
+
+SHORT: list[Any] = [
+    Native,
+    Dated,
+    Loose,
+    Written,
+    Whole,
+    Computed,
+    Checked,
+    Renamed,
+    WrittenDate,
+    WholeDate,
+    ComputedDate,
+]
+SHORT += [Nested, Tagged, Around]
+LONG: list[Any] = [Deep, Text]
 OPTIONS: list[dict[str, Any]] = [
     {},
     {"by_alias": False},
@@ -127,7 +173,8 @@ OPTIONS: list[dict[str, Any]] = [
 def books() -> list[Book]:
     author = Author.objects.create(name="Ann")
     for title in ("One", 'é "2" \u2028 <b>', "日本 🎉"):
-        Book.objects.create(title=title, author=author, extra={"a": [1, None, 2.5]})
+        book = Book.objects.create(title=title, author=author, extra={"a": [1, None, 2.5]})
+        book.tags.set([Tag.objects.create(name=name) for name in ("a", "b")])
     return list(Book.objects.order_by("title"))
 
 
@@ -153,7 +200,7 @@ def answers(response: Any, view: Callable[[], Any], api: API | None = None, **op
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "is_plain", lambda *_: False)
+                patched.setattr(_answering, "_direct", lambda *_: None)
             answer = TestClient(api).get("/")
             found.append((answer.status_code, json.loads(answer.content), answer["Content-Type"]))
     return found
@@ -191,6 +238,99 @@ def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
         assert len(by_ninja) == 2
 
 
+@isolate_apps("tests.shelf")
+def test_every_relation(by_ninja: list[Any]) -> None:
+    class Owner(models.Model):
+        name = models.CharField(max_length=9)
+
+        class Meta:
+            app_label = "shelf"
+
+    class Card(models.Model):
+        owner = models.OneToOneField(Owner, models.CASCADE)
+        friends = models.ManyToManyField(Owner, related_name="friend_cards")
+        above = models.ForeignKey("self", models.CASCADE, null=True, related_name="below")
+        scan = models.FileField()
+
+        class Meta:
+            app_label = "shelf"
+
+        @property
+        def text(self) -> str:
+            return "text"
+
+    class Name(Schema):
+        name: str
+
+    class Low(Schema):
+        id: int
+        owner: Name
+
+    class WithCard(Schema):
+        name: str
+        card: Low | None = None
+        friend_cards: list[Low]
+
+    class Whole(Schema):
+        owner: WithCard
+        friends: list[Name]
+        above: Low | None
+        below: list[Low]
+
+    class WithFile(Schema):
+        scan: str
+
+    class WithProperty(Schema):
+        text: str
+
+    ann, bob = Owner(id=1, name="Ann"), Owner(id=2, name="Bob")
+    card = Card(id=1, owner=ann, above=None, scan="a.txt")
+    low = Card(id=2, owner=bob, above=card, scan="")
+    caches: Any = {
+        ann: {"friend_cards": [low], "card": card},
+        bob: {"friend_cards": [], "card": low},
+        card: {"friends": [ann, bob], "below": [low]},
+        low: {"friends": [], "below": []},
+    }
+    for one, cached in caches.items():
+        for name, values in cached.items():
+            if isinstance(values, list):
+                found = getattr(one, name).none()
+                found._result_cache = values
+                vars(one).setdefault("_prefetched_objects_cache", {})[name] = found
+            else:
+                one._state.fields_cache[name] = values
+    alone = Owner(id=3, name="Eve")
+    vars(alone)["_prefetched_objects_cache"] = {"friend_cards": vars(bob)["_prefetched_objects_cache"]["friend_cards"]}
+    alone._state.fields_cache["card"] = None  # as when it was looked for and is missing
+
+    for schema, value, left in (
+        (Whole, card, 1),
+        (Whole, low, 1),
+        (WithCard, alone, 1),
+        (WithFile, card, 2),
+        (WithProperty, card, 2),
+    ):
+        by_ninja.clear()
+        direct, expected = answers(schema, partial(lambda value: value, value))
+        assert direct == expected
+        assert len(by_ninja) == left, schema
+
+
+def test_relations_ask_the_database_as_often(books: list[Book], django_assert_num_queries: Any) -> None:
+    api = API()
+    api.get("/", response=list[Tagged])(
+        lambda: Book.objects.select_related("author").prefetch_related("tags").order_by("title")
+    )
+    api.get("/lazy", response=list[Tagged])(lambda: Book.objects.order_by("title"))
+    client = TestClient(api)
+    with django_assert_num_queries(2):
+        found = client.get("/").json()
+    assert [one["tags"] for one in found] == [[{"name": "a"}, {"name": "b"}]] * 3
+    with django_assert_num_queries(7):
+        assert client.get("/lazy").json() == found
+
+
 @pytest.mark.parametrize("many", [True, False])
 def test_the_same_errors(books: list[Book], many: bool) -> None:
     books[0].title = "x" * 13
@@ -200,7 +340,7 @@ def test_the_same_errors(books: list[Book], many: bool) -> None:
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "is_plain", lambda *_: False)
+                patched.setattr(_answering, "_direct", lambda *_: None)
             with pytest.raises(Exception) as error:
                 TestClient(api).get("/")
         found.append((type(error.value), str(error.value)))

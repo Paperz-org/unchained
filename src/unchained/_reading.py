@@ -14,6 +14,12 @@ from ninja.schema import DjangoGetter
 
 
 @cache
+def is_column(kind: Any, name: str) -> bool:
+    """Whether an attribute of a model is a value of its row; a file is given by its address."""
+    return any(field.attname == name and not isinstance(field, FileField) for field in kind._meta.concrete_fields)
+
+
+@cache
 def is_plain(schema: Any, kind: Any) -> bool:
     """
     Whether pydantic can read `kind` by itself: each field is a column of the model.
@@ -24,9 +30,8 @@ def is_plain(schema: Any, kind: Any) -> bool:
         return False
     if {*schema.__pydantic_decorators__.model_validators} != {"_run_root_validator"}:
         return False  # the user's own, which may count on what ninja gives
-    columns = {field.attname for field in kind._meta.concrete_fields if not isinstance(field, FileField)}
     read = [field.validation_alias or name for name, field in schema.model_fields.items()]
-    return all(isinstance(name, str) and name in columns for name in read)
+    return all(isinstance(name, str) and is_column(kind, name) for name in read)
 
 
 def _new(cls: Any, values: Any, schema: Any, context: Any = None) -> Any:

@@ -18,7 +18,12 @@ _ninja: Any = vars(Schema)["_run_root_validator"].__func__
 _INSIDE = {"schema", "items_schema", "keys_schema", "values_schema", "extras_schema", "definitions", "steps"}
 
 
-def _is_simple(schema: Any) -> bool:
+def is_ninja(node: Any) -> bool:
+    """Whether this part of a schema of pydantic is the code that ninja puts around each of its own."""
+    return node["type"] == "function-wrap" and getattr(node["function"]["function"], "__func__", None) is _ninja
+
+
+def is_simple(schema: Any) -> bool:
     """Whether ninja's code gives pydantic what is in the object, and nothing else."""
     if schema._ninja_resolvers or schema.model_config.get("extra") or schema.model_config.get("validate_assignment"):
         return False
@@ -46,12 +51,10 @@ class _Direct:
         if kind in ("union", "tagged-union"):
             self.unions = True  # what it chooses depends on what is inside
             return node
-        if kind == "function-wrap":
-            code = node["function"]["function"]
-            if getattr(code, "__func__", None) is _ninja and _is_simple(code.__self__):
-                self.found += 1
-                inner = self.of(node["schema"])
-                return {**inner, "ref": node["ref"]} if "ref" in node else inner
+        if kind == "function-wrap" and is_ninja(node) and is_simple(node["function"]["function"].__self__):
+            self.found += 1
+            inner = self.of(node["schema"])
+            return {**inner, "ref": node["ref"]} if "ref" in node else inner
         return {
             name: {key: self.of(field) for key, field in value.items()}
             if name == "fields" and isinstance(value, dict)
@@ -66,16 +69,20 @@ class _Direct:
 _CAN_REBUILD = "_use_prebuilt" in (SchemaValidator.__text_signature__ or "")
 
 
+def validator(core: Any) -> Any:
+    make: Any = SchemaValidator
+    return make(core, _use_prebuilt=False).validate_python if _CAN_REBUILD else None
+
+
 @cache
 def _validator(model: Any) -> Any:
     """None when it would not differ from ninja's."""
-    if not _CAN_REBUILD or not model.__pydantic_complete__:
+    if not model.__pydantic_complete__:
         return None
     direct = _Direct(model.__pydantic_core_schema__)
     if not direct.found or (direct.unions and direct.core["type"] == "definitions"):
         return None
-    make: Any = SchemaValidator
-    return make(direct.core, _use_prebuilt=False).validate_python
+    return validator(direct.core)
 
 
 def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
