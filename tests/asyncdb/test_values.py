@@ -408,15 +408,16 @@ async def test_the_details_of_an_error() -> None:
 
 async def test_the_connection_tells_the_same() -> None:
     def ask(_: Any) -> Any:
-        info = connection.connection.info
+        wrapper: Any = connection
+        info = wrapper.connection.info
         return (
             info.server_version,
             info.parameter_status("TimeZone"),
             info.parameter_status("nothing"),
             info.transaction_status,
-            connection.is_usable(),
-            connection.pg_version,
-            connection.get_autocommit(),
+            wrapper.is_usable(),
+            wrapper.pg_version,
+            wrapper.get_autocommit(),
         )
 
     await same(ask)
@@ -465,7 +466,8 @@ async def test_a_text_for_another_type() -> None:
     same_day = User.objects.extra(where=["date_joined::date = %s"], params=["2026-12-26"])
     assert [user.pk async for user in same_day] == [found.pk]
     value: Any = Cast(Value("12"), models.IntegerField())
-    assert (await User.objects.annotate(it=value).aget()).it == 12
+    annotated: Any = User.objects.annotate(it=value)
+    assert (await annotated.aget()).it == 12
 
 
 async def test_the_same_parameter_in_two_places() -> None:
