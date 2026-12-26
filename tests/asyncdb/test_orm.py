@@ -19,6 +19,7 @@ from django.utils.connection import ConnectionDoesNotExist
 from unchained.asyncdb import atomic, run_sync
 
 ENGINE = os.environ["DATABASE"]
+DRIVER = os.environ.get("DRIVER", "asyncpg")
 HAS_DRIVER = ENGINE != "sqlite3"
 SLEEP = {"postgresql": "(select pg_sleep({})) is not null", "mysql": "sleep({}) = 0"}.get(ENGINE, "")
 needs_driver = pytest.mark.skipif(not HAS_DRIVER, reason="SQLite does not wait")
@@ -183,7 +184,9 @@ async def test_the_options_of_the_connection_hold() -> None:
 
 @only_postgresql
 async def test_an_isolation_level_that_does_not_exist(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("unchained.asyncdb.postgresql.driver.connect", None)  # nothing to leave open
+    monkeypatch.setattr(
+        f"unchained.asyncdb.postgresql.{'asyncpg_driver' if DRIVER == 'asyncpg' else 'driver'}.connect", None
+    )  # nothing to leave open
     options = connections["other"].settings_dict["OPTIONS"]
     given = options["isolation_level"]
     options["isolation_level"] = 99
@@ -499,13 +502,15 @@ async def test_connections_are_closed_at_the_end_of_the_loop() -> None:
 
 @only_postgresql
 async def test_a_reading_that_stops_with_the_loop_leaves_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncpg
     from psycopg import AsyncConnection
 
     opened: list[Any] = []
-    connect = AsyncConnection.connect
+    module: Any = asyncpg if DRIVER == "asyncpg" else AsyncConnection
+    connect = module.connect
 
-    async def noted(**options: Any) -> Any:
-        opened.append(await connect(**options))
+    async def noted(*args: Any, **options: Any) -> Any:
+        opened.append(await connect(*args, **options))
         return opened[-1]
 
     async def stop(turns: int) -> None:
@@ -518,7 +523,7 @@ async def test_a_reading_that_stops_with_the_loop_leaves_nothing_open(monkeypatc
             await asyncio.sleep(0)
 
     await fill(60)
-    monkeypatch.setattr(AsyncConnection, "connect", noted)
+    monkeypatch.setattr(module, "connect", noted)
     for turns in range(25):
         await asyncio.to_thread(asyncio.run, stop(turns))
-        assert all(real.closed for real in opened), turns
+        assert all(real.is_closed() if DRIVER == "asyncpg" else real.closed for real in opened), turns

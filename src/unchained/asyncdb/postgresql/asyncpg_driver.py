@@ -1,0 +1,728 @@
+"""
+PostgreSQL through asyncpg, which costs less than half of psycopg, with what Django expects of psycopg.
+
+Values: those that asyncpg writes and reads as psycopg does go through it. For all others, in both
+directions, psycopg makes the text that PostgreSQL reads or writes: JSON, arrays, ranges, hstore, what a
+project registers... So are the errors, which are the classes of psycopg.
+
+Parameters: PostgreSQL is told their types, as psycopg does with `server_side_binding`. What Django compiles
+is made for it. SQL written by hand is not, as in `interval %s`: psycopg writes the values in it, as usual.
+"""
+
+import re
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
+from importlib import import_module
+from types import SimpleNamespace
+from typing import Any, NamedTuple, Self
+from urllib.parse import urlencode
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import psycopg
+from django.db.backends.postgresql import base
+from psycopg import errors, sql
+from psycopg._copy_base import TextFormatter, _parse_row_text
+from psycopg._queries import PostgresClientQuery, _split_query
+from psycopg.adapt import AdaptersMap, PyFormat, Transformer
+from psycopg.pq import DiagnosticField, Format, TransactionStatus
+from psycopg.types.datetime import TimestamptzLoader
+from psycopg.types.numeric import Int2, Int4, Int8
+from sqlalchemy.dialects.postgresql.psycopg import PGDialectAsync_psycopg
+
+from ..bridge import bridged, wait
+from ..wrapper import Streaming
+
+asyncpg: Any = import_module("asyncpg")  # without types, and optional
+
+#: What both drivers read alike, and what this one writes from an object of Python.
+_OBJECTS = {
+    16: "bool", 17: "bytea", 20: "int8", 21: "int2", 23: "int4", 26: "oid", 701: "float8", 1082: "date",
+    1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval", 2950: "uuid",
+}  # fmt: skip
+_TEXTS = {19: "name", 25: "text", 1042: "bpchar", 1043: "varchar", 3802: "jsonb"}
+_NATIVE = {**_OBJECTS, **_TEXTS}
+_OBJECT_NAMES = {*_OBJECTS.values()}
+_TIMESTAMPTZ = 1184
+
+#: The options that both drivers have, the others need psycopg.
+_SSL = {"sslmode", "sslcert", "sslkey", "sslrootcert", "sslcrl"}
+_SETTINGS = {"application_name", "options"}
+OPTIONS = {"dbname", "user", "password", "host", "port", "passfile", "connect_timeout", *_SSL, *_SETTINGS}
+
+# errors
+
+_FIELDS = {
+    "severity": DiagnosticField.SEVERITY,
+    "severity_en": DiagnosticField.SEVERITY_NONLOCALIZED,
+    "sqlstate": DiagnosticField.SQLSTATE,
+    "message": DiagnosticField.MESSAGE_PRIMARY,
+    "detail": DiagnosticField.MESSAGE_DETAIL,
+    "hint": DiagnosticField.MESSAGE_HINT,
+    "position": DiagnosticField.STATEMENT_POSITION,
+    "internal_position": DiagnosticField.INTERNAL_POSITION,
+    "internal_query": DiagnosticField.INTERNAL_QUERY,
+    "context": DiagnosticField.CONTEXT,
+    "schema_name": DiagnosticField.SCHEMA_NAME,
+    "table_name": DiagnosticField.TABLE_NAME,
+    "column_name": DiagnosticField.COLUMN_NAME,
+    "data_type_name": DiagnosticField.DATATYPE_NAME,
+    "constraint_name": DiagnosticField.CONSTRAINT_NAME,
+    "server_source_filename": DiagnosticField.SOURCE_FILE,
+    "server_source_line": DiagnosticField.SOURCE_LINE,
+    "server_source_function": DiagnosticField.SOURCE_FUNCTION,
+}
+
+
+def _error(error: BaseException) -> psycopg.Error:
+    """That of psycopg, with its `sqlstate` and `diag`."""
+    state = getattr(error, "sqlstate", None)
+    if isinstance(error, asyncpg.PostgresError) and state and type(error) is not asyncpg.PostgresError:
+        found = {field: getattr(error, name, None) for name, field in _FIELDS.items()}
+        info = {field: None if value is None else str(value).encode() for field, value in found.items()}
+        lines = [str(error.args[0])]
+        for title, name in (("DETAIL", "detail"), ("HINT", "hint"), ("CONTEXT", "context")):
+            if value := getattr(error, name, None):
+                lines.append(f"{title}:  {value}")
+        kind: Any = errors._class_for_state(state)
+        return kind("\n".join(lines), info=info)  # type: ignore[no-any-return]
+    if isinstance(error, TimeoutError):
+        return errors.ConnectionTimeout("connection timeout expired")
+    if isinstance(error, (asyncpg.DataError, ValueError)):
+        return psycopg.DataError(str(error))
+    if isinstance(error, asyncpg.InterfaceError):
+        is_closed = "closed" in str(error)
+        return psycopg.OperationalError(str(error)) if is_closed else psycopg.InterfaceError(str(error))
+    if isinstance(error, asyncpg.InternalClientError):
+        return psycopg.InternalError(str(error))
+    return psycopg.OperationalError(str(error))
+
+
+@contextmanager
+def _errors() -> Generator[None]:
+    try:
+        yield
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError, OSError, ValueError) as error:
+        raise _error(error) from error
+
+
+# parameters
+
+
+def _of_int(value: int) -> str | None:
+    if -(2**15) <= value < 2**15:
+        return "::int2"
+    if -(2**31) <= value < 2**31:
+        return "::int4"
+    return "::int8" if -(2**63) <= value < 2**63 else None
+
+
+#: The types psycopg says to the server for the objects that asyncpg writes. None is left to the server.
+_CASTS: dict[type, str | Callable[[Any], str | None]] = {
+    type(None): "",
+    str: "",
+    bool: "::bool",
+    int: _of_int,
+    Int2: "::int2",
+    Int4: "::int4",
+    Int8: "::int8",
+    float: "::float8",
+    UUID: "::uuid",
+    bytes: "::bytea",
+    date: "::date",
+    datetime: lambda value: "::timestamptz" if value.tzinfo else "::timestamp",
+    timedelta: "::interval",
+}
+
+
+@lru_cache(4096)
+def _numbered(query: str, casts: tuple[str, ...]) -> str:
+    """`%s::date` as `$1::date`, with the types of the parameters."""
+    parts = _split_query(query.encode())
+    if len(parts) - 1 != len(casts):
+        raise psycopg.ProgrammingError(
+            f"the query has {len(parts) - 1} placeholders but {len(casts)} parameters were passed"
+        )
+    found = [
+        f"{part.pre.decode()}${number}{cast}" for number, (part, cast) in enumerate(zip(parts, casts, strict=False), 1)
+    ]
+    return "".join(found) + parts[-1].pre.decode()
+
+
+def _compares(query: str, params: Sequence[Any]) -> bool:
+    """
+    Whether PostgreSQL may have to see that two parameters are the same, as in `select a + %s group by a + %s`.
+
+    It does for values written in the query, never for `$1` and `$2`.
+    """
+    if len(params) < 2 or not ("GROUP BY" in query or "DISTINCT" in query):
+        return False
+    return any(one is other or one == other for index, one in enumerate(params) for other in params[:index])
+
+
+#: What returns rows, or counts them. For the others, one trip to the server is enough.
+_ROWS = {
+    "select", "insert", "update", "delete", "merge", "with", "values", "table", "show", "explain", "fetch",
+    "execute", "call",
+}  # fmt: skip
+_CONTROL = {"begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release"}
+_first_word = re.compile(r"(?:\s|\(|--[^\n]*(?:\n|$)|/\*.*?\*/)*(\w*)", re.DOTALL)
+_pieces = re.compile(
+    r"""\b[eE]'(?:[^'\\]|\\.|'')*'|'[^']*'|"[^"]*"|(\$\w*\$).*?\1|--[^\n]*|/\*.*?\*/|;""",
+    re.DOTALL,
+)
+
+
+_nothing = re.compile(r"(?:\s|;|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
+
+
+@lru_cache(4096)
+def _word(query: str) -> str:
+    found = _first_word.match(query)
+    return found[1].lower() if found else ""
+
+
+def _statements(query: str) -> list[str]:
+    if ";" not in query:
+        return [query]
+    found, start = [], 0
+    for piece in _pieces.finditer(query):
+        if piece[0] == ";":
+            found.append(query[start : piece.start()])
+            start = piece.end()
+    found.append(query[start:])
+    return [one for one in found if _word(one)] or [query]
+
+
+# results
+
+
+class Column(NamedTuple):
+    name: str
+    type_code: int
+    display_size: None = None
+    internal_size: None = None
+    precision: None = None
+    scale: None = None
+    null_ok: None = None
+
+
+class _Result(NamedTuple):
+    rows: Sequence[Any]
+    status: str
+    #: None when it has no rows, and not an empty list of them
+    columns: list[Column] | None
+    #: what to call on some of the columns
+    loads: list[tuple[int, Callable[[Any], Any]]]
+
+    def affected(self) -> int:
+        if self.columns is not None:
+            return len(self.rows)
+        last = self.status.rsplit(" ", 1)[-1]
+        return int(last) if last.isdigit() else -1
+
+    def read(self, start: int, end: int | None) -> list[tuple[Any, ...]]:
+        rows = self.rows[start:end]
+        if not self.loads:
+            return [*map(tuple, rows)]
+        found = []
+        for row in rows:
+            values = [*row]
+            for index, load in self.loads:
+                if values[index] is not None:
+                    values[index] = load(values[index])
+            found.append(tuple(values))
+        return found
+
+
+_EMPTY = _Result((), "", None, [])
+
+
+class _Real(asyncpg.Connection):  # type: ignore[misc]
+    """asks nothing to the server about the types it does not know: they are read as text."""
+
+    async def _introspect_types(self, typeoids: Any, timeout: Any) -> Any:
+        read_as_text(self, typeoids)
+        return [], self  # as if a statement with a name had asked, for the one in progress to stay
+
+    name = "none"
+
+
+def read_as_text(real: Any, oids: Any) -> None:
+    settings = real._protocol.get_settings()
+    for oid in oids:
+        settings.set_builtin_type_codec(oid, str(oid), "", "scalar", 25, "text")
+
+
+#: Those that asyncpg knows but reads as other objects than psycopg, like inet or point.
+_OTHERS = sorted({*asyncpg.protocol.BUILTIN_TYPE_NAME_MAP.values()} - {*_NATIVE})
+
+
+class Info:
+    """`connection.info`"""
+
+    encoding = "utf-8"
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def parameter_status(self, name: str) -> str | None:
+        return getattr(self._real.get_settings(), name, None)
+
+    @property
+    def server_version(self) -> int:
+        version = self._real.get_server_version()
+        return int(version.major * 10000 + version.micro)  # 17.4 is 17.0.4 for asyncpg
+
+    @property
+    def backend_pid(self) -> int:
+        return int(self._real.get_server_pid())
+
+    @property
+    def transaction_status(self) -> TransactionStatus:
+        if self._real.is_closed():
+            return TransactionStatus.UNKNOWN
+        return TransactionStatus.INTRANS if self._real.is_in_transaction() else TransactionStatus.IDLE
+
+
+class Connection:
+    #: for psycopg, which adapts values without a connection too
+    connection = None
+
+    def __init__(self, real: Any, adapters: AdaptersMap, timezone: Any, session: str) -> None:
+        self.real = real
+        self.adapters = AdaptersMap(adapters)
+        self.info = Info(real)
+        self.autocommit = True
+        self.isolation_level: psycopg.IsolationLevel | None = None
+        self.localize = self._localize(timezone, session)
+        self._typed: dict[tuple[str, tuple[str, ...]], str] = {}
+        self._described: dict[Any, tuple[list[Column] | None, list[Any]]] = {}
+        read_as_text(real, _OTHERS)
+
+    def _localize(self, timezone: Any, session: str) -> Callable[[datetime], datetime] | None:
+        """Django has it in its own timezone, or without any."""
+        if timezone is UTC:
+            return None
+        zone = ZoneInfo(session)
+
+        def localize(value: datetime) -> datetime:
+            return value.astimezone(zone).replace(tzinfo=timezone)
+
+        class Loader(TimestamptzLoader):  # within an array, a range...
+            def load(self, data: Any) -> datetime:
+                return localize(super().load(data))
+
+        self.adapters.register_loader("timestamptz", Loader)
+        return localize
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.real.is_closed())
+
+    broken = closed
+
+    def cursor(self) -> "Cursor":
+        return Cursor(self)
+
+    @bridged
+    def _end(self, how: str) -> None:
+        if self.real.is_in_transaction():
+            with _errors():
+                wait(self.real.execute(how))
+
+    def commit(self) -> None:
+        self._end("COMMIT")
+
+    def rollback(self) -> None:
+        self._end("ROLLBACK")
+
+    def close(self) -> None:
+        wait(self.real.close(timeout=2))
+
+    def terminate(self) -> None:
+        self.real.terminate()
+
+    # parameters
+
+    def _cast(self, value: Any, tx: Any) -> tuple[Any, str]:
+        """A parameter, and the type to tell."""
+        found = _CASTS.get(type(value))
+        cast = found if found is None or isinstance(found, str) else found(value)
+        if cast is not None:
+            if type(value) is str and "\x00" in value:
+                raise psycopg.DataError("PostgreSQL text fields cannot contain NUL (0x00) bytes")
+            return value, cast
+        dumper = tx.get_dumper(value, PyFormat.TEXT)
+        data = dumper.dump(value)
+        text = None if data is None else bytes(data).decode()
+        if not (known := self.adapters.types.get(dumper.oid) if dumper.oid else None):
+            return text, ""
+        name = known.regtype if known.oid == dumper.oid else f"{known.regtype}[]"
+        return text, f"::text::{name}" if known.oid == dumper.oid and dumper.oid in _OBJECTS else f"::{name}"
+
+    async def _bind(self, query: str, params: Any) -> tuple[str, list[Any]]:
+        """The query with numbered parameters."""
+        tx = Transformer(self)
+        bound = [self._cast(value, tx) for value in params]
+        key = query, tuple(cast for _, cast in bound)
+        found = self._typed.get(key)
+        if found is None:
+            found = _numbered(*key)
+            if "" in key[1]:
+                # a text can be for another type, say a date: PostgreSQL reads it, as it does for a literal
+                statement = await self.real._get_statement(found, None)
+                types = [one.name for one in statement._get_parameters()]
+                casts = [
+                    f"::text::{name}" if not cast and name in _OBJECT_NAMES else cast
+                    for cast, name in zip(key[1], types, strict=True)
+                ]
+                found = _numbered(query, tuple(casts))
+            if len(self._typed) > 1000:
+                self._typed.clear()
+            self._typed[key] = found
+        return found, [value for value, _ in bound]
+
+    def literal(self, query: Any, params: Any) -> str:
+        """The query with its parameters written in it, by psycopg."""
+        if isinstance(query, sql.Composable):
+            query = query.as_string(self)
+        if params is None:
+            return query.decode() if isinstance(query, bytes) else str(query)
+        written = PostgresClientQuery(Transformer(self))
+        written.convert(query, params)
+        return written.query.decode()
+
+    # queries
+
+    async def begin(self) -> None:
+        if not self.autocommit and not self.real.is_in_transaction():
+            level = self.isolation_level
+            await self.real.execute(f"BEGIN ISOLATION LEVEL {level.name.replace('_', ' ')}" if level else "BEGIN")
+
+    async def bound(self, query: str, params: Any) -> _Result:
+        if _compares(query, params):
+            [found] = await self.written(self.literal(query, params), is_constant=False)
+            return found
+        await self.begin()
+        try:
+            return await self.ask(*await self._bind(query, params))
+        except BaseException:
+            self._typed.clear()  # the schema may have changed
+            raise
+
+    async def written(self, query: str, is_constant: bool) -> list[_Result]:
+        """What a query that may be several gives."""
+        await self.begin()
+        statements = _statements(query)
+        if len(statements) == 1:
+            if _word(query) in _ROWS:
+                return [await self.ask(query, (), is_constant)]
+            if _nothing.fullmatch(query):  # asyncpg fails on the answer, and the pool asks this
+                await self.real.execute("select")
+                return [_EMPTY]
+            return [_Result((), await self.real.execute(query), None, [])]
+        words = {*map(_word, statements)}
+        if not words & _ROWS or re.search(r"\bbegin\s+atomic\b", query, re.IGNORECASE):
+            return [_Result((), await self.real.execute(query), None, [])]
+        if self.real.is_in_transaction() or words & _CONTROL:
+            return [found for one in statements for found in await self.written(one, is_constant=False)]
+        async with self.real.transaction():
+            return [found for one in statements for found in await self.written(one, is_constant=False)]
+
+    async def ask(self, query: str, params: Sequence[Any], is_cached: bool = True) -> _Result:
+        real = self.real
+
+        def execute(statement: Any, timeout: Any) -> Any:
+            return real._protocol.bind_execute(statement, params, "", 0, True, timeout)
+
+        if is_cached:
+            (rows, status, _), statement = await real._do_execute(query, execute, None)
+        else:
+            statement = await real._get_statement(query, None, use_cache=False)
+            rows, status, _ = await execute(statement, None)
+        described = self._described.get(statement)
+        if described is None:
+            described = self._describe(statement)
+            if is_cached:
+                if len(self._described) > 1000:
+                    self._described.clear()
+                self._described[statement] = described
+        columns, loads = described
+        if columns is None and rows:
+            columns = []  # `select` alone gives a row, of nothing
+        return _Result(rows, status.decode() if status else "", columns, loads)
+
+    def _describe(self, statement: Any) -> tuple[list[Column] | None, list[Any]]:
+        columns = [Column(one.name, one.type.oid) for one in statement._get_attributes()]
+        loads: list[Any] = []
+        tx = Transformer(self)
+        for index, column in enumerate(columns):
+            if column.type_code not in _NATIVE:
+                loads.append((index, _from_text(tx.get_loader(column.type_code, Format.TEXT).load)))
+            elif column.type_code == _TIMESTAMPTZ and self.localize:
+                loads.append((index, self.localize))
+        return columns or None, loads
+
+
+def _from_text(load: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    return lambda text: load(text.encode() if type(text) is str else text)  # bytes for a "char"
+
+
+class Cursor:
+    lastrowid = None
+    arraysize = 1
+    name: str | None = None
+
+    def __init__(self, connection: Connection, is_typed: bool = False) -> None:
+        self.connection = connection
+        self.is_typed = is_typed
+        self.closed = False
+        self._asked: tuple[Any, Any] | None = None
+        self._show([_EMPTY])
+
+    def _show(self, results: list[_Result]) -> None:
+        self._results = results
+        self._result = results[0]
+        self._at = 0
+
+    @property
+    def adapters(self) -> AdaptersMap:
+        return self.connection.adapters
+
+    @property
+    def _query(self) -> Any:
+        """For `connection.queries`."""
+        return SimpleNamespace(query=self.connection.literal(*self._asked).encode()) if self._asked else None
+
+    @property
+    def description(self) -> list[Column] | None:
+        return self._result.columns
+
+    @property
+    def rowcount(self) -> int:
+        return self._result.affected()
+
+    @property
+    def rownumber(self) -> int:
+        return self._at
+
+    @property
+    def statusmessage(self) -> str:
+        return self._result.status
+
+    def _run(self, query: Any, params: Any, is_typed: bool) -> list[_Result]:
+        if self.closed:
+            raise psycopg.InterfaceError("the cursor is closed")
+        connection = self.connection
+        with _errors():
+            if is_typed and params is not None and type(query) is str and type(params) in (tuple, list):
+                return [wait(connection.bound(query, params))]
+            return wait(connection.written(connection.literal(query, params), is_constant=not params))
+
+    @bridged
+    def execute(self, query: Any, params: Any = None) -> "Cursor":
+        self._show([_EMPTY])
+        self._asked = query, params
+        self._show(self._run(query, params, self.is_typed))
+        return self
+
+    @bridged
+    def executemany(self, query: Any, params_seq: Any) -> None:
+        total = 0
+        for params in params_seq:
+            # prepared once: the types are only in the way in SQL which is not for data
+            [result, *_] = self._run(query, params, type(query) is str and _word(query) in _ROWS)
+            total += max(result.affected(), 0)
+        self._show([_Result((), f"MANY {total}", None, [])])
+
+    def nextset(self) -> bool | None:
+        if len(self._results) < 2:
+            return None
+        self._show(self._results[1:])
+        return True
+
+    def _read(self, size: int | None) -> list[tuple[Any, ...]]:
+        if self._result.columns is None and not self._result.rows:
+            raise psycopg.ProgrammingError("the last operation didn't produce records")
+        found = self._result.read(self._at, None if size is None else self._at + size)
+        self._at += len(found)
+        return found
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        found = self._read(1)
+        return found[0] if found else None
+
+    def fetchmany(self, size: int = 0) -> list[tuple[Any, ...]]:
+        return self._read(size or self.arraysize)
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._read(None)
+
+    def __iter__(self) -> Iterator[tuple[Any, ...]]:
+        while (row := self.fetchone()) is not None:
+            yield row
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.closed = True
+        self._show([_EMPTY])
+
+    def callproc(self, name: Any, args: Any = None) -> Any:
+        mixin: Any = base.CursorMixin
+        return mixin.callproc(self, name, args)
+
+    def copy(self, statement: Any, params: Any = None) -> "_Copy":
+        return _Copy(self.connection, self.connection.literal(statement, params))
+
+
+class Stream(Streaming, Cursor):
+    """The same as psycopg with a name: the server keeps the rows, even without a transaction."""
+
+    itersize = 100
+
+    def __init__(self, wrapper: Any, name: str) -> None:
+        super().__init__(wrapper.connection)
+        self.name = name
+        self.quoted = sql.Identifier(name).as_string(None)
+        self.is_open = False
+        self.start(wrapper)
+
+    @bridged
+    def execute(self, query: Any, params: Any = None) -> "Stream":
+        hold = "WITH" if self.connection.autocommit else "WITHOUT"
+        written = self.connection.literal(query, params)
+        self._run(f"DECLARE {self.quoted} NO SCROLL CURSOR {hold} HOLD FOR {written}", None, False)
+        self.is_open = True
+        return self
+
+    @bridged
+    def _read(self, size: int | None) -> list[tuple[Any, ...]]:
+        with _errors():
+            count = "ALL" if size is None else size
+            found = wait(self.connection.ask(f"FETCH FORWARD {count} FROM {self.quoted}", (), is_cached=False))
+        self._show([found])
+        return [*found.read(0, None)]
+
+    def __iter__(self) -> Iterator[tuple[Any, ...]]:
+        while rows := self._read(self.itersize):
+            yield from rows
+
+    def close_for_good(self) -> None:
+        real = self.connection.real
+        if self.is_open and not self.wrapper.is_broken and not real.is_closed():
+            self.is_open = False
+            with _errors():
+                # one in a transaction that failed is gone
+                if self.connection.info.transaction_status == TransactionStatus.IDLE or self.wrapper.is_usable():
+                    wait(real.execute(f"CLOSE {self.quoted}"))
+        Cursor.close(self)
+
+
+class _Copy:
+    """`with cursor.copy(...)`, whose data is in memory: psycopg writes and reads the rows."""
+
+    def __init__(self, connection: Connection, statement: str) -> None:
+        self.connection = connection
+        self.statement = statement
+        self.formatter = TextFormatter(Transformer(connection))
+        self.is_in = re.search(r"\bfrom\s+stdin\b", statement, re.IGNORECASE) is not None
+        self.data: list[Any] = []
+        self.has_types = False
+
+    @bridged
+    def __enter__(self) -> Self:
+        with _errors():
+            wait(self.connection.begin())
+            if not self.is_in:
+                wait(self.connection.real._protocol.copy_out(self.statement, self._keep, None))
+        # a part has several rows
+        self.lines = iter(b"".join(self.data).splitlines(keepends=True)) if not self.is_in else iter(())
+        return self
+
+    async def _keep(self, data: Any) -> None:
+        self.data.append(bytes(data))
+
+    @bridged
+    def __exit__(self, kind: object, error: object, _: object) -> None:
+        if not self.is_in:
+            return
+        self.data.append(self.formatter.end())
+        with _errors():
+            if kind is None:
+                wait(self.connection.real._protocol.copy_in(self.statement, self._given(), None, None, None, None))
+
+    async def _given(self) -> AsyncIterator[bytes]:
+        for data in self.data:
+            yield bytes(data)
+
+    def write(self, data: Any) -> None:
+        self.data.append(self.formatter.write(data))
+
+    def write_row(self, row: Any) -> None:
+        self.data.append(self.formatter.write_row(row))
+
+    def set_types(self, types: Any) -> None:
+        registry = self.connection.adapters.types
+        oids = [kind if isinstance(kind, int) else registry.get_oid(kind) for kind in types]
+        if self.is_in:
+            self.formatter.transformer.set_dumper_types(oids, Format.TEXT)
+        else:
+            self.formatter.transformer.set_loader_types(oids, Format.TEXT)
+            self.has_types = True
+
+    def read(self) -> bytes:
+        return next(self.lines, b"")
+
+    def read_row(self) -> Any:
+        line = self.read()
+        if not line:
+            return None
+        if not self.has_types:
+            self.set_types(["text"] * (line.count(b"\t") + 1))
+        return _parse_row_text(line, self.formatter.transformer)
+
+    def rows(self) -> Iterator[Any]:
+        while (row := self.read_row()) is not None:
+            yield row
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self.lines
+
+
+class Dialect(PGDialectAsync_psycopg):
+    """For the pool, which closes connections and checks them."""
+
+    def do_terminate(self, dbapi_connection: Any) -> None:
+        dbapi_connection.terminate()
+
+
+def connect(params: dict[str, Any], timezone: Any, session: str) -> Connection:
+    query = {name: params[name] for name in _SSL if name in params}
+    settings = {name: str(params[name]) for name in _SETTINGS if name in params}
+    given = {
+        "host": params.get("host"),
+        "port": params.get("port"),
+        "user": params.get("user"),
+        "password": params.get("password"),
+        "database": params["dbname"],
+        "passfile": params.get("passfile"),
+        "timeout": float(params["connect_timeout"]) if params.get("connect_timeout") else None,
+    }
+    with _errors():
+        real = wait(
+            asyncpg.connect(
+                f"postgresql://?{urlencode(query)}",
+                **{name: value for name, value in given.items() if value is not None or name == "timeout"},
+                server_settings={"TimeZone": session, **settings},
+                connection_class=_Real,
+            )
+        )
+    return Connection(real, params["context"].adapters, timezone, session)

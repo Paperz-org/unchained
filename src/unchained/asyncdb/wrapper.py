@@ -1,11 +1,12 @@
 """What the engines share: an async driver, seen as a sync one by SQLAlchemy's adapters."""
 
+import asyncio
 from typing import Any
 
 from django.db.backends.base.base import BaseDatabaseWrapper
 
-from .bridge import bridged, is_bridged
-from .pools import Pool, pool_of
+from .bridge import bridged, is_bridged, spawn
+from .pools import Pool, pool_of, pools_in_use
 from .scopes import open_scope
 
 
@@ -110,3 +111,45 @@ class Bridged(BaseDatabaseWrapper):
         else:
             # cut in the middle of something: another request must not get it, or nobody is there to close it
             self._entry.invalidate()
+
+
+class Streaming:
+    """A cursor on the server: its connection is given back once it is read, not after each part."""
+
+    wrapper: Any
+
+    def start(self, wrapper: Any) -> None:
+        self.wrapper = wrapper
+        self.loop = asyncio.get_running_loop()
+        wrapper.is_streaming = True
+        self.pools = pools_in_use()
+        self.pools.streams.add(self)
+
+    def close_for_good(self) -> None:
+        """On the server."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        if not self.wrapper.is_streaming:
+            return
+        if is_bridged():
+            self.end()
+        else:
+            # `break` in an `async for`: Python drops the iterator wherever it wants
+            self.loop.call_soon_threadsafe(self._end_later)
+
+    def _end_later(self) -> None:
+        task = self.loop.create_task(spawn(self.end))
+        self.pools.ending.add(task)
+        task.add_done_callback(self.pools.ending.discard)
+
+    def end(self) -> None:
+        if self not in self.pools.streams:
+            return
+        self.pools.streams.remove(self)
+        self.wrapper.is_streaming = False
+        try:
+            self.close_for_good()
+        finally:
+            if not self.wrapper.in_atomic_block:
+                self.wrapper.close()

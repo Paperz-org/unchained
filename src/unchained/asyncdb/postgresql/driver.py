@@ -1,6 +1,6 @@
 """SQLAlchemy's adapter for psycopg, with what Django expects of its cursors."""
 
-import asyncio
+from collections import deque
 from collections.abc import Iterator
 from typing import Any
 
@@ -14,9 +14,8 @@ from sqlalchemy.dialects.postgresql.psycopg import (
     PGDialectAsync_psycopg,
 )
 
-from ..bridge import is_bridged, spawn, wait
-from ..pools import pools_in_use
-from ..wrapper import Proxy
+from ..bridge import wait
+from ..wrapper import Proxy, Streaming
 
 Dialect = PGDialectAsync_psycopg
 CURSORS: dict[Any, Any] = {base.Cursor: AsyncClientCursor, base.ServerBindingCursor: AsyncCursor}
@@ -36,7 +35,17 @@ class _Copy:
         return wait(self.real.__aexit__(*error))
 
     def __iter__(self) -> Iterator[Any]:
-        rows = aiter(self.copy)
+        return self._each(self.copy)
+
+    def rows(self) -> Iterator[Any]:
+        return self._each(self.copy.rows())
+
+    def set_types(self, types: Any) -> None:
+        self.copy.set_types(types)
+
+    @staticmethod
+    def _each(given: Any) -> Iterator[Any]:
+        rows = aiter(given)
         while True:
             try:
                 yield wait(anext(rows))
@@ -52,6 +61,13 @@ class Cursor(Proxy, AsyncAdapt_psycopg_cursor):
         mixin: Any = base.CursorMixin
         return mixin.callproc(self, name, args)
 
+    def nextset(self) -> Any:
+        real: Any = self._cursor
+        found = real.nextset()  # not async in psycopg
+        if found:
+            self._rows = deque(wait(self._cursor.fetchall()) if self._cursor.description else ())
+        return found
+
     def copy(self, *args: Any, **options: Any) -> _Copy:
         real: Any = self._cursor
         return _Copy(real.copy(*args, **options))
@@ -61,16 +77,11 @@ class ServerSideCursor(ClientCursorMixin[Any], AsyncServerCursor[Any]):
     pass
 
 
-class Stream(Proxy, AsyncAdapt_psycopg_ss_cursor):
-    """A cursor on the server: its connection is given back once it is read, not after each part."""
-
+class Stream(Streaming, Proxy, AsyncAdapt_psycopg_ss_cursor):
     def __init__(self, wrapper: Any, name: str) -> None:
         self.wrapper = wrapper
-        self.loop = asyncio.get_running_loop()
         super().__init__(wrapper.connection, name)
-        wrapper.is_streaming = True
-        self.pools = pools_in_use()
-        self.pools.streams.add(self)
+        self.start(wrapper)
 
     def _make_new_cursor(self, connection: Any) -> Any:
         options = {"name": self.name, "scrollable": False, "withhold": connection.autocommit}
@@ -78,30 +89,8 @@ class Stream(Proxy, AsyncAdapt_psycopg_ss_cursor):
             return connection.cursor(**options)
         return ServerSideCursor(connection, **options)
 
-    def close(self) -> None:
-        if not self.wrapper.is_streaming:
-            return
-        if is_bridged():
-            self.end()
-        else:
-            # `break` in an `async for`: Python drops the iterator wherever it wants
-            self.loop.call_soon_threadsafe(self._end_later)
-
-    def _end_later(self) -> None:
-        task = self.loop.create_task(spawn(self.end))
-        self.pools.ending.add(task)
-        task.add_done_callback(self.pools.ending.discard)
-
-    def end(self) -> None:
-        if self not in self.pools.streams:
-            return
-        self.pools.streams.remove(self)
-        self.wrapper.is_streaming = False
-        try:
-            super().close()
-        finally:
-            if not self.wrapper.in_atomic_block:
-                self.wrapper.close()
+    def close_for_good(self) -> None:
+        AsyncAdapt_psycopg_ss_cursor.close(self)
 
 
 class Connection(Proxy, AsyncAdapt_psycopg_connection):

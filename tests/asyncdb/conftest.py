@@ -27,12 +27,19 @@ def pytest_configure() -> None:
     database: dict[str, Any] = {**address(name), **ENGINES[name]}
     if name != "sqlite3":
         database["OPTIONS"] = {"pool": {"max_size": 5, "timeout": 5}}
+    if name == "postgresql":
+        database["OPTIONS"]["driver"] = os.environ.get("DRIVER", "asyncpg")
     other = {**database, "TEST": {"NAME": f"{database['TEST']['NAME']}_other"}, "CONN_HEALTH_CHECKS": True}
     if name == "postgresql":
         other["OPTIONS"] = {**OTHER_OPTIONS, **database["OPTIONS"]}
     settings.configure(
         DATABASES={"default": database, "other": other},
-        INSTALLED_APPS=["unchained.asyncdb", "django.contrib.contenttypes", "django.contrib.auth"],
+        INSTALLED_APPS=[
+            "unchained.asyncdb",
+            "django.contrib.contenttypes",
+            "django.contrib.auth",
+            *(["django.contrib.postgres"] if name == "postgresql" else []),
+        ],
         USE_TZ=True,
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
     )
