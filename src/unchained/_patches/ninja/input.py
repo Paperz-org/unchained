@@ -12,15 +12,13 @@ import sys
 from functools import cache
 from typing import Any, NamedTuple
 
-from django.http import QueryDict
-from django.utils.datastructures import MultiValueDict
 from ninja import Schema
 from ninja.params.models import BodyModel, ParamModel
 from ninja.parser import Parser
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator
 
-from ._structs import read
+from ..._structs import read
 
 _ninja: Any = vars(Schema)["_run_root_validator"].__func__
 #: where a schema has others
@@ -219,23 +217,6 @@ def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
     return cls.model_validate(data, context=context)
 
 
-_appendlist: Any = QueryDict.appendlist
-
-
-def _append(self: Any, key: Any, value: Any) -> None:
-    """Django's, without what it does for bytes and for classes that change its other methods."""
-    if type(key) is str and type(value) is str and type(self) is QueryDict and self._mutable:
-        lists: Any = MultiValueDict
-        if key in self:
-            lists._getlist(self, key).append(value)
-        else:
-            lists.setlist(self, key, [value])
-    else:
-        _appendlist(self, key, value)
-
-
-def ask_directly() -> None:
-    query: Any = QueryDict
-    query.appendlist = _append
+def apply() -> None:
     model: Any = ParamModel
     model.resolve = classmethod(_resolve)

@@ -31,8 +31,8 @@ from ninja.streaming import _StreamAlias
 from pydantic import ValidationError
 from pydantic_core import PydanticCustomError, core_schema
 
-from ._prefetching import list_of
-from ._reading import is_column
+from ._patches.django.models import is_column
+from ._patches.django.prefetch import list_of
 
 if TYPE_CHECKING:
     from inspect import Parameter

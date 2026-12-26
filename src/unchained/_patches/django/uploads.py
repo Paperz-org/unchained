@@ -87,7 +87,7 @@ def _iter(self: Any) -> Iterator[Any]:
         yield _django.parse_boundary_stream(part, _django.MAX_TOTAL_HEADER_SIZE)
 
 
-def cut_directly() -> None:
+def apply() -> None:
     parser: Any = Parser
     parser.__iter__ = _iter
     reading: Any = requests

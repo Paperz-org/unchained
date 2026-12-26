@@ -25,12 +25,12 @@ from ninja.renderers import JSONRenderer
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, SchemaSerializer, SchemaValidator
 
-from ._asking import is_ninja, is_simple, validator
-from ._prefetching import list_of
-from ._reading import columns, is_column
-from ._rows import Rows
-from ._structs import write
-from ._writing import ordinary
+from ..._rows import Rows
+from ..._structs import write
+from ..._writing import ordinary
+from ..django.models import columns, is_column
+from ..django.prefetch import list_of
+from .input import is_ninja, is_simple, validator
 
 _ninja: Any = Operation._result_to_response
 _NATIVE = {"int", "float", "bool", "str"}
@@ -350,6 +350,6 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
     return temporal_response
 
 
-def answer_directly() -> None:
+def apply() -> None:
     operation: Any = Operation
     operation._result_to_response = _answer

@@ -5,8 +5,10 @@ description = "Django's engine with FastAPI's interface."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    # its fixes for sync code around async views, see _asgi.py
-    "asgiref>=3.14",
+    # its fixes for sync code around async views, see _patches/django/handler.py
+    "asgiref>=3.14,<4",
+    # the versions whose private parts are known, see _patches
+    "django>=5.2,<6.2",
     "django-jazzmin>=4",
     "django-ninja>=1.8,<2",
     # the app builds on parts of nanodjango that are not public
@@ -43,7 +45,8 @@ where = ["src"]
 include = ["unchained*"]
 
 [tool.setuptools.package-data]
-unchained = ["py.typed", "*.pyi", "templates/*.html"]
+unchained = ["py.typed", "templates/*.html"]
+"unchained._patches" = ["*.pyi"]
 
 [dependency-groups]
 dev = [
@@ -134,7 +137,8 @@ testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 DJANGO_SETTINGS_MODULE = "tests.settings"
 pythonpath = ["."]
-addopts = "-n 3"
+addopts = "-n 3 --strict-markers"
+markers = ["patches: about what only makes requests faster, off with `UNCHAINED_PATCHES=0`"]
 
 [tool.coverage.run]
 source = ["unchained"]

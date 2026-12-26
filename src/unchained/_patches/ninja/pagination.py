@@ -59,9 +59,9 @@ def _patched(kind: Any, base: Any) -> None:
     kind.paginate_queryset, kind.apaginate_queryset = ours, aours
 
 
-def count_once(pagination: Any) -> None:
-    """In the module of ninja, once it is imported."""
-    if not hasattr(pagination, "_unchained"):
-        pagination._unchained = True
-        for kind in (pagination.LimitOffsetPagination, pagination.PageNumberPagination):
-            _patched(kind, pagination.AsyncPaginationBase)
+def apply() -> None:
+    # imported late: ninja fixes the page sizes when this module is imported
+    from ninja import pagination
+
+    for kind in (pagination.LimitOffsetPagination, pagination.PageNumberPagination):
+        _patched(kind, pagination.AsyncPaginationBase)

@@ -13,7 +13,7 @@ from django.db.models import Prefetch, query
 from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
-from unchained import _prefetching
+from unchained._patches.django import prefetch as prefetch_patch
 
 pytestmark = pytest.mark.django_db
 
@@ -116,7 +116,7 @@ def both(asked: Callable[[], Any], look: Callable[[Any], Any]) -> tuple[Any, Any
 
     ours = undone()
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(query, "prefetch_one_level", _prefetching._django)
+        patched.setattr(query, "prefetch_one_level", prefetch_patch._django)
         return ours, undone()
 
 
@@ -177,10 +177,14 @@ def test_no_manager_until_it_is_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     found = list(titles().prefetch_related("tags"))
     assert len(found) == 3
     assert len(made) == 1  # the one that finds them all
-    assert [names(_prefetching.related(one, "tags")) for one in found] == [["b", "a", "c"], ["b", "a", "c"], ["a", "c"]]
+    assert [names(prefetch_patch.related(one, "tags")) for one in found] == [
+        ["b", "a", "c"],
+        ["b", "a", "c"],
+        ["a", "c"],
+    ]
     assert len(made) == 1
     list(found[0].tags.all())
-    assert names(_prefetching.related(found[0], "tags")) == ["b", "a", "c"]
+    assert names(prefetch_patch.related(found[0], "tags")) == ["b", "a", "c"]
 
 
 def test_the_same_object_twice() -> None:
@@ -243,7 +247,7 @@ def test_a_key_is_converted_once(monkeypatch: pytest.MonkeyPatch) -> None:
     [book] = found.prefetch_related("tags")
     ours = len(converted)
     converted.clear()
-    monkeypatch.setattr(_prefetching, "_once", lambda convert, manager: convert)
+    monkeypatch.setattr(prefetch_patch, "_once", lambda convert, manager: convert)
     [same] = found.prefetch_related("tags")
     assert len(converted) - ours == 2  # it has three tags
     assert names(book.tags.all()) == names(same.tags.all()) == ["b", "a", "c"]
@@ -256,7 +260,7 @@ def test_any_key_is_converted_as_by_django(value: Any) -> None:
             self._prefetch_related_val_book_id = value
 
     results = [Result(), Result()]
-    asked = _prefetching._once(lambda result: [result._prefetch_related_val_book_id], Book(pk=uuid4()).tags)
+    asked = prefetch_patch._once(lambda result: [result._prefetch_related_val_book_id], Book(pk=uuid4()).tags)
     assert [asked(result) for result in results] == [[value], [value]]
 
 
@@ -268,5 +272,5 @@ def test_a_relation_with_several_columns_is_left_to_django() -> None:
     def convert(result: Any) -> Any:
         return result
 
-    assert _prefetching._once(convert, Manager()) is convert
-    assert _prefetching._once(convert, object()) is convert
+    assert prefetch_patch._once(convert, Manager()) is convert
+    assert prefetch_patch._once(convert, object()) is convert

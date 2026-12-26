@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from .servers import UNCHAINED, ok, probe, write
+from ..servers import UNCHAINED, ok, probe, write
 
 MAIN = """
     import threading
@@ -126,7 +126,7 @@ ASK = """
     from django.contrib.auth.models import User
     from django.contrib.sessions.models import Session
     from django.core.handlers.asgi import ASGIHandler
-    from unchained._asgi import Handler
+    from unchained._patches.django.handler import Handler
 
     async def ask(handler, path, cookies, method="GET", headers=(), body=b""):
         sent, asked, finished = [], [], asyncio.Event()
@@ -282,7 +282,7 @@ def test_threads_serve_several_requests_one_at_a_time(folder: Path) -> None:
         same = len(set(threads))
         threads.clear()
         await asyncio.gather(*(ask(handler, "/api/where", {{}}) for _ in range(60)))
-        from unchained._asgi import _workers
+        from unchained._patches.asgiref import _workers
         await ask(handler, "/api/background", {{}})
         finished.set()
         await asyncio.gather(*tasks)

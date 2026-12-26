@@ -1,0 +1,152 @@
+"""
+What unchained changes in the libraries it is made of: all of it is listed here, by library.
+
+Two kinds:
+
+- `OPTIONAL` ones only make requests faster: the answers stay the same. They are applied when unchained is
+  imported. `UNCHAINED_PATCHES=0` leaves them out, for instance to know whether a bug comes from one of them.
+- `NEEDED` ones are for what unchained does and the library does not. They are applied by what needs them.
+
+`tests/test_patches.py` compares the libraries with and without unchained: one that is not listed fails there.
+"""
+
+import os
+from importlib import import_module
+from typing import NamedTuple
+
+
+class Patch(NamedTuple):
+    #: where it is: a module in this package with an `apply` function, for the optional ones
+    module: str
+    #: what is replaced
+    replaces: tuple[str, ...]
+    why: str
+    #: what only the last versions of Django have
+    recent: tuple[str, ...] = ()
+
+
+OPTIONAL = (
+    Patch(
+        "django.http",
+        (
+            "django.http.response.ResponseHeaders._convert_to_charset",
+            "django.http.response._charset_from_content_type_re",
+            "django.http.request.split_domain_port",
+            "django.http.request.QueryDict.appendlist",
+        ),
+        "The same headers, charsets and hosts are worked out again for each request.",
+    ),
+    Patch(
+        "django.settings",
+        ("django.conf.LazySettings.__getattribute__",),
+        "Each setting that is read is first looked for among the methods of the settings.",
+    ),
+    Patch(
+        "django.urls",
+        ("django.urls.resolvers.URLResolver.resolve",),
+        "Routes are tried one by one: the last of 400 costs more than a query.",
+    ),
+    Patch(
+        "django.uploads",
+        (
+            "django.http.multipartparser.Parser.__iter__",
+            "django.http.multipartparser.parse_header_parameters",
+            "django.http.request.parse_header_parameters",
+        ),
+        "A form is read as a stream, in small pieces, even when it is whole in memory.",
+    ),
+    Patch(
+        "django.sql",
+        (
+            "django.db.models.sql.compiler.SQLCompiler.as_sql",
+            "django.db.models.sql.compiler.SQLInsertCompiler.as_sql",
+        ),
+        "The text of a query is written again each time, while only its values change.",
+    ),
+    Patch(
+        "django.filters",
+        (
+            "django.db.models.sql.query.Query.add_q",
+            "django.db.models.options.Options._expire_cache",
+            "django.db.models.query_utils.RegisterLookupMixin._clear_cached_class_lookups",
+        ),
+        "The field, the joins and the comparison of `filter(id=5)` are looked for again each time.",
+    ),
+    Patch(
+        "django.prefetch",
+        ("django.db.models.query.prefetch_one_level",),
+        "`prefetch_related` makes a manager and a query for each object, only to keep a list in them.",
+    ),
+    Patch(
+        "django.models",
+        ("django.db.models.base.Model.from_db",),
+        "An object made from a row goes through all that `Model(...)` accepts.",
+        recent=("django.db.models.base.ModelState.__del__",),
+    ),
+    Patch(
+        "asgiref",
+        ("asgiref.sync.SyncToAsync.context_to_thread_executor",),
+        "A thread is started, then ended, for each request with sync code.",
+    ),
+    Patch(
+        "ninja.schemas",
+        ("ninja.schema.DjangoGetter.__new__",),
+        "Each object is wrapped before pydantic reads it, even when pydantic can read it by itself.",
+    ),
+    Patch(
+        "ninja.input",
+        ("ninja.params.models.ParamModel.resolve",),
+        "What a request sends goes through Python code that is there for the objects of Django.",
+    ),
+    Patch(
+        "ninja.output",
+        ("ninja.operation.Operation._result_to_response",),
+        "Objects become dictionaries, one by one, then JSON.",
+    ),
+)
+
+#: Applied by the first `paginate`: ninja reads the page sizes in the settings when its module is imported.
+PAGINATION = Patch(
+    "ninja.pagination",
+    tuple(
+        f"ninja.pagination.{kind}.{name}"
+        for kind in ("LimitOffsetPagination", "PageNumberPagination")
+        for name in ("paginate_queryset", "apaginate_queryset")
+    ),
+    "The rows are counted for each page, even when the page tells how many there are.",
+)
+
+NEEDED = (
+    Patch(
+        "nanodjango",
+        ("nanodjango.app_meta._app_module", "nanodjango.app.urlpatterns", "nanodjango.contrib.django_ninja"),
+        "nanodjango allows one app per process, and tests have many. Its plugin for ninja loads `black` in each server.",
+    ),
+    Patch(
+        "..asyncdb.scopes",
+        (
+            "django.db.connections._connections",
+            "django.db.models.base.sync_to_async",
+            "django.db.models.query.sync_to_async",
+            "django.db.models.fields.related_descriptors.sync_to_async",
+            "django.contrib.sessions.backends.db.sync_to_async",
+            "django.contrib.contenttypes.fields.sync_to_async",
+            "django.utils.asyncio.get_running_loop",
+            "asgiref.sync.AsyncToSync.__call__",
+        ),
+        "The ORM of Django goes to a thread for each query of async code, and has one connection per thread.",
+    ),
+)
+
+#: Whether the optional ones are wanted
+ARE_ON = os.environ.get("UNCHAINED_PATCHES", "1") != "0"
+
+_applied = set[str]()
+
+
+def apply(*patches: Patch) -> None:
+    """Once for each, unless they are off."""
+    for patch in patches:
+        if ARE_ON and patch.module not in _applied:
+            _applied.add(patch.module)
+            import_module(f"{__name__}.{patch.module}").apply()

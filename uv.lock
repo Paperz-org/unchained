@@ -2932,6 +2932,7 @@ name = "unchained"
 source = { editable = "." }
 dependencies = [
     { name = "asgiref" },
+    { name = "django" },
     { name = "django-jazzmin" },
     { name = "django-ninja" },
     { name = "nanodjango" },
@@ -3031,9 +3032,10 @@ popular = [
 [package.metadata]
 requires-dist = [
     { name = "aiomysql", marker = "extra == 'mysql'", specifier = ">=0.3" },
-    { name = "asgiref", specifier = ">=3.14" },
+    { name = "asgiref", specifier = ">=3.14,<4" },
     { name = "asyncpg", marker = "extra == 'asyncpg'", specifier = ">=0.32,<0.33" },
     { name = "cryptography", marker = "extra == 'mysql'" },
+    { name = "django", specifier = ">=5.2,<6.2" },
     { name = "django-jazzmin", specifier = ">=4" },
     { name = "django-ninja", specifier = ">=1.8,<2" },
     { name = "msgspec", marker = "extra == 'msgspec'", specifier = ">=0.20" },

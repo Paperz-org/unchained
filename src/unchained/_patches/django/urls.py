@@ -237,5 +237,5 @@ def _choose(self: Any, path: Any) -> Any:
     return _django(index.narrow(self, match[0]), path)
 
 
-def resolve_directly() -> None:
+def apply() -> None:
     _resolver.resolve = _resolve

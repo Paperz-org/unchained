@@ -4,7 +4,7 @@ on:
 
 jobs:
   test:
-    name: Python ${{ matrix.python }}, Django ${{ matrix.django }}
+    name: Python ${{ matrix.python }}, Django ${{ matrix.django }}${{ matrix.patches == '0' && ', no patches' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -13,6 +13,7 @@ jobs:
           - { python: "3.11", django: "5.2" }
           - { python: "3.12", django: "6.0" }
           - { python: "3.14", django: "6.1" }
+          - { python: "3.14", django: "6.1", patches: "0" }
     services:
       postgresql:
         image: postgres:17
@@ -27,6 +28,8 @@ jobs:
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 2s --health-retries 60
     env:
+      # "0": without what only makes requests faster
+      UNCHAINED_PATCHES: ${{ matrix.patches || '1' }}
       POSTGRESQL: postgres@127.0.0.1:5432
       MYSQL: root@127.0.0.1:3306
     steps:
@@ -39,4 +42,4 @@ jobs:
           version: "latest"
 
       - name: Test
-        run: uv run --isolated --python ${{ matrix.python }} --with "django~=${{ matrix.django }}.0" pytest --cov --cov-fail-under=98
+        run: uv run --isolated --python ${{ matrix.python }} --with "django~=${{ matrix.django }}.0" pytest ${{ matrix.patches != '0' && '--cov --cov-fail-under=98' || '' }}

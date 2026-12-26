@@ -98,7 +98,11 @@ def books() -> list[Book]:
 @pytest.fixture
 def direct(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Whether each answer was written by msgspec alone."""
-    from unchained import _answering
+    from unchained._patches import ARE_ON
+    from unchained._patches.ninja import output
+
+    if not ARE_ON:
+        pytest.skip("msgspec never writes an answer alone")
 
     seen: list[bool] = []
 
@@ -107,7 +111,7 @@ def direct(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
         seen.append(content is not None)
         return content
 
-    monkeypatch.setattr(_answering, "write", write)
+    monkeypatch.setattr(output, "write", write)
     return seen
 
 

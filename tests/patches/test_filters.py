@@ -13,7 +13,7 @@ from django.db.models.sql.where import WhereNode
 from django.test.utils import register_lookup
 
 from tests.shelf.models import Author, Book, Tag
-from unchained import _describing
+from unchained._patches.django import filters as filters_patch
 
 ONE, TWO = Book(id=uuid.UUID(int=1)), Book(id=uuid.UUID(int=2))
 DAY = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
@@ -22,7 +22,7 @@ DAY = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
 @pytest.fixture(autouse=True)
 def described(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
     found: dict[Any, Any] = {}
-    monkeypatch.setattr(_describing, "_described", found)
+    monkeypatch.setattr(filters_patch, "_described", found)
     yield found
 
 
@@ -45,7 +45,7 @@ def result(queryset: Any, how: Any, asked: Any, reuse_all: bool) -> Any:
 
 
 def same(queryset: Any, asked: Any, reuse_all: bool = False) -> None:
-    ours, django = (result(queryset, how, asked, reuse_all) for how in (_describing._add_q, _describing._django))
+    ours, django = (result(queryset, how, asked, reuse_all) for how in (filters_patch._add_q, filters_patch._django))
     assert ours == django
 
 
@@ -149,11 +149,14 @@ def test_on_a_query_that_has_something(queryset: Any) -> None:
 def test_what_comes_after_changes_nothing_kept(described: Any) -> None:
     def text(add_q: Any) -> str:
         with pytest.MonkeyPatch.context() as patched:
-            patched.setattr(_describing._query, "add_q", add_q)
+            patched.setattr(filters_patch._query, "add_q", add_q)
             found = Book.objects.filter(tags__name="a").filter(tags__name="b").exclude(author__name="c")
             return str(found.order_by("author__name").query)
 
-    texts = {text(add_q) for add_q in (_describing._add_q, _describing._add_q, _describing._add_q, _describing._django)}
+    texts = {
+        text(add_q)
+        for add_q in (filters_patch._add_q, filters_patch._add_q, filters_patch._add_q, filters_patch._django)
+    }
     assert len(texts) == 1
 
 
@@ -182,7 +185,7 @@ def test_a_new_comparison_is_seen(described: Any) -> None:
 
 
 def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, described: Any) -> None:
-    monkeypatch.setattr(_describing, "MOST", 2)
+    monkeypatch.setattr(filters_patch, "MOST", 2)
     for name in ("id", "username", "email"):
         same(User.objects.all(), Q(**{name: "1"}))
     assert [key[-1][-1][0][0] for key in described] == ["username", "email"]
@@ -202,5 +205,5 @@ def test_related_objects_are_found_with_it(monkeypatch: pytest.MonkeyPatch, desc
     assert names() == expected
     asked = {key[-1][-1][0][0] for key, kept in described.items() if kept}
     assert {"author__in", "book__in"} <= asked
-    monkeypatch.setattr(_describing, "_django", None)  # all is known by now
+    monkeypatch.setattr(filters_patch, "_django", None)  # all is known by now
     assert names() == expected

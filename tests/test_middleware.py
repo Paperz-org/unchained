@@ -148,11 +148,13 @@ def source(*extra: str) -> str:
     return MAIN.replace("*EXTRA", names)
 
 
+@pytest.mark.patches
 def test_the_default_middleware_need_no_thread(tmp_path: Path) -> None:
     write(tmp_path, source())
     assert asked(tmp_path, "[status, trips['all']]") == [200, 0]
 
 
+@pytest.mark.patches
 @pytest.mark.parametrize("extra", [("Plain",), ("Plain", "Mine"), ("Mine",)])
 def test_with_others_all_take_one_trip(tmp_path: Path, extra: tuple[str, ...]) -> None:
     write(tmp_path, source(*extra))
@@ -160,6 +162,7 @@ def test_with_others_all_take_one_trip(tmp_path: Path, extra: tuple[str, ...]) -
     assert asked(tmp_path, "[status, trips['all'] <= 4]") == [200, True]
 
 
+@pytest.mark.patches
 @pytest.mark.parametrize("extra", ["OwnAsync", "Chosen"])
 def test_middleware_with_async_code_or_a_choice_stay_async(tmp_path: Path, extra: str) -> None:
     write(tmp_path, source(extra))
@@ -167,6 +170,7 @@ def test_middleware_with_async_code_or_a_choice_stay_async(tmp_path: Path, extra
     assert asked(tmp_path, "[status, trips['all']]") == [200, trips]
 
 
+@pytest.mark.patches
 def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
     write(tmp_path, "urlpatterns = []")
     script = """
@@ -178,7 +182,7 @@ def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
     from django.core.handlers.exception import convert_exception_to_response
     from django.http import Http404, HttpRequest, HttpResponse
     from django.utils.deprecation import MiddlewareMixin
-    from unchained._asgi import Direct
+    from unchained._patches.django.middleware import Direct
 
     def step(name, asking, answering):
         class Step(MiddlewareMixin):

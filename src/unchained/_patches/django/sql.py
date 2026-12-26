@@ -32,7 +32,7 @@ _KNOWN = {
     *("table_map", "used_aliases", "filter_is_sticky", "_extra_select_cache", "_annotation_select_cache"),
     *("base_table", "_lookup_joins"),
 }
-_COMPARED = {
+COMPARED = {
     *(lookups.Exact, lookups.IExact, lookups.In, lookups.IsNull, lookups.Range),
     *(lookups.GreaterThan, lookups.GreaterThanOrEqual, lookups.LessThan, lookups.LessThanOrEqual),
     *(lookups.Contains, lookups.IContains, lookups.StartsWith, lookups.IStartsWith),
@@ -146,7 +146,7 @@ class _Reader:
         kind = type(node)
         if kind is WhereNode:
             return self.where(node)
-        if kind not in _COMPARED or node.bilateral_transforms or hasattr(node.rhs, "as_sql"):
+        if kind not in COMPARED or node.bilateral_transforms or hasattr(node.rhs, "as_sql"):
             raise _Other
         left = self.column(node.lhs)
         if kind in _NULL:
@@ -290,6 +290,6 @@ def _insert(self: Any) -> Any:
     return statements
 
 
-def write_once() -> None:
+def apply() -> None:
     _compiler.as_sql = _write
     _inserter.as_sql = _insert

@@ -20,8 +20,11 @@ from ninja.schema import DjangoGetter
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tests.shelf.models import Author
-from unchained import API, Body, File, Form, Path, Query, Router, Schema, UploadedFile, _answering, _asking
-from unchained._asking import _resolve
+from unchained import API, Body, File, Form, Path, Query, Router, Schema, UploadedFile
+from unchained._patches.django import http as http_patch
+from unchained._patches.ninja import input as input_patch
+from unchained._patches.ninja import output as output_patch
+from unchained._patches.ninja.input import _resolve
 from unchained.testing import TestClient
 
 
@@ -143,7 +146,7 @@ BODIES: dict[str, tuple[Any, list[Any]]] = {
 
 def by_ninja(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("_validator", "_body"):
-        monkeypatch.setattr(_asking, name, lambda model: None)
+        monkeypatch.setattr(input_patch, name, lambda model: None)
 
 
 @pytest.fixture(params=["direct", "ninja"])
@@ -270,14 +273,14 @@ def test_a_schema_that_waits_for_another() -> None:
     class Waiting(Schema):
         later: "Later"  # type: ignore[name-defined]  # noqa: F821 - on purpose
 
-    assert _asking._validator(Waiting) is None
+    assert input_patch._validator(Waiting) is None
 
 
 @pytest.fixture
 def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """One that cannot make a validator without ninja's code."""
-    caches: list[Any] = [_asking._validator, _asking._body, _answering._direct]
-    monkeypatch.setattr(_asking, "_CAN_REBUILD", False)
+    caches: list[Any] = [input_patch._validator, input_patch._body, output_patch._direct]
+    monkeypatch.setattr(input_patch, "_CAN_REBUILD", False)
     for one in caches:
         one.cache_clear()
     yield
@@ -442,13 +445,13 @@ def test_a_body_is_read_as_json_does(name: str, embed: bool, monkeypatch: pytest
     client: Any = TestClient(api)
     bodies = [b'{"other": 1, "sent": ' + raw + b"}" for raw in RAW] if embed else RAW
     read: list[Any] = []
-    usual = _asking._read
+    usual = input_patch._read
 
     def followed(*asked: Any) -> Any:
         read.append(usual(*asked))
         return read[-1]
 
-    monkeypatch.setattr(_asking, "_read", followed)
+    monkeypatch.setattr(input_patch, "_read", followed)
 
     def answers() -> list[Any]:
         found = [client.post("/", data=body, content_type="application/json") for body in bodies]
@@ -467,7 +470,7 @@ def test_random_numbers_are_the_same() -> None:
         many: list[float]
         some: Any
 
-    how: Any = _asking._body(Sent)
+    how: Any = input_patch._body(Sent)
     for _ in range(200):
         texts = [
             f"{chance.choice(['', '-'])}{chance.randint(0, 10 ** chance.randint(0, 20))}"
@@ -501,12 +504,12 @@ def test_what_json_would_change_is_not_read_directly() -> None:
             model_config = option
             name: str
 
-        assert _asking._body(Sent) is None
+        assert input_patch._body(Sent) is None
 
     class Usual(BodyModel):
         name: str
 
-    assert _asking._body(Usual) is not None
+    assert input_patch._body(Usual) is not None
 
     class Informed(BodyModel):
         name: str
@@ -516,7 +519,7 @@ def test_what_json_would_change_is_not_read_directly() -> None:
         def check(cls, name: str, info: Any) -> str:
             return f"{name} {info.mode}"
 
-    assert _asking._body(Informed) is None
+    assert input_patch._body(Informed) is None
 
 
 def test_query_parameters_are_added_as_django_does() -> None:
@@ -528,7 +531,7 @@ def test_query_parameters_are_added_as_django_does() -> None:
         ours = kind(asked, mutable=True)
         django = kind("", mutable=True)
         for key, value in parse_qsl(asked, keep_blank_values=True):
-            _asking._appendlist(django, key, value)
+            http_patch._appendlist(django, key, value)
         assert (type(ours), dict(ours.lists())) == (type(django), dict(django.lists()))
     ours = QueryDict("a=1", mutable=True)
     ours.appendlist(b"a", b"2")

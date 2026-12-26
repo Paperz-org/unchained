@@ -8,14 +8,7 @@ with lent():
     from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
     from ninja.errors import HttpError, ValidationError
 
-    from ._answering import answer_directly
-    from ._asking import ask_directly
-    from ._compiling import write_once
-    from ._describing import describe_once
-    from ._prefetching import prefetch_lists
-    from ._reading import read_directly
-    from ._resolving import resolve_directly
-    from ._uploading import cut_directly
+    from . import _patches
     from .asyncdb import atomic, run_sync
     from .context import BaseState
     from .injection import Depends
@@ -24,14 +17,7 @@ with lent():
     from .routing import API, Router, paginate
     from .settings import UnchainedSettings
 
-ask_directly()
-read_directly()
-prefetch_lists()
-write_once()
-describe_once()
-answer_directly()
-resolve_directly()
-cut_directly()
+    _patches.apply(*_patches.OPTIONAL)
 
 if TYPE_CHECKING:
     from .app import Unchained

@@ -13,7 +13,7 @@ from django.db.models.sql.subqueries import InsertQuery
 from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
-from unchained import _compiling
+from unchained._patches.django import sql as sql_patch
 
 pytestmark = pytest.mark.django_db
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.django_db
 @pytest.fixture(autouse=True)
 def inserted(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
     found: dict[Any, Any] = {}
-    monkeypatch.setattr(_compiling, "_inserted", found)
+    monkeypatch.setattr(sql_patch, "_inserted", found)
     yield found
 
 
@@ -39,9 +39,7 @@ def statement(how: Any, *objects: Any, returning: Any = None, raw: bool = False,
 
 
 def same(*objects: Any, **options: Any) -> None:
-    assert statement(_compiling._insert, *objects, **options) == statement(
-        _compiling._django_insert, *objects, **options
-    )
+    assert statement(sql_patch._insert, *objects, **options) == statement(sql_patch._django_insert, *objects, **options)
 
 
 def test_kept(inserted: Any) -> None:
@@ -109,7 +107,7 @@ def test_a_field_saves_its_file_once(inserted: Any) -> None:
             app_label = "shelf"
 
     for name in ("first", "second", Lower(Value("THIRD"))):
-        statement(_compiling._insert, Paper(id=1, name=name))
+        statement(sql_patch._insert, Paper(id=1, name=name))
     assert saved == ["first", "second", saved[2]] and any(inserted.values())
 
 
@@ -149,7 +147,7 @@ def test_a_default_of_the_database() -> None:
 
 
 def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, inserted: Any) -> None:
-    monkeypatch.setattr(_compiling, "MOST", 1)
+    monkeypatch.setattr(sql_patch, "MOST", 1)
     same(Tag(id=1, name="a"))
     same(Group(id=1, name="a"))
     assert [key[2] for key in inserted] == ["auth_group"]

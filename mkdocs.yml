@@ -87,4 +87,5 @@ nav:
   - Commands: commands.md
   - Django apps and deployment: project.md
   - Testing: testing.md
+  - What is changed in Django: patches.md
   - Contributing: contributing.md

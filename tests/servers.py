@@ -26,7 +26,7 @@ def environment(**extra: str) -> dict[str, str]:
     return {
         "PATH": f"{BIN}:/usr/bin:/bin",
         "HOME": os.environ.get("HOME", "/"),
-        **{name: value for name, value in os.environ.items() if name.startswith("COVERAGE_")},
+        **{name: value for name, value in os.environ.items() if name.startswith(("COVERAGE_", "UNCHAINED_PATCHES"))},
         "DJANGO_SECRET_KEY": "for the tests",
         "DJANGO_SUPERUSER_PASSWORD": "for the tests",
         **extra,

@@ -10,7 +10,7 @@ import pytest
 from django.core.exceptions import RequestAborted
 from django.core.handlers.asgi import ASGIHandler
 
-from unchained._asgi import Handler
+from unchained._patches.django.handler import Handler
 
 
 def receiving(messages: list[dict[str, Any]]) -> tuple[Callable[[], Awaitable[Any]], list[Any]]:

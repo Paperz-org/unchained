@@ -18,7 +18,7 @@ from django.db.models.query_utils import RegisterLookupMixin
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import AND, WhereNode
 
-from ._compiling import _COMPARED
+from .sql import COMPARED
 
 #: The filters that are kept, the oldest one leaves.
 MOST = 1000
@@ -117,7 +117,7 @@ def _learn(query: Any, before: dict[str, Any], values: list[Any]) -> _Described 
     if any(after[name] is not before.get(name) for name in after.keys() - _CHANGED):
         return None
     leaves = _leaves(query.where)
-    known = all(type(leaf) in _COMPARED and type(leaf.lhs) is Col for leaf in leaves)
+    known = all(type(leaf) in COMPARED and type(leaf.lhs) is Col for leaf in leaves)
     # Django drops a condition that is there twice: that depends on the values
     if not known or len(leaves) != len(values) or len({(type(one), one.lhs) for one in leaves}) != len(leaves):
         return None
@@ -173,7 +173,7 @@ def _forgetting(change: Any) -> Any:
     return changed
 
 
-def describe_once() -> None:
+def apply() -> None:
     _query.add_q = _add_q
     options: Any = Options
     options._expire_cache = _forgetting(options._expire_cache)

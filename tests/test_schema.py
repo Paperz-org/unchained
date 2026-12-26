@@ -141,7 +141,7 @@ def detours(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
 def by_ninja(schema: Any, source: Any) -> Any:
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr("unchained._reading.is_plain", lambda *_: False)
+        patched.setattr("unchained._patches.ninja.schemas.is_plain", lambda *_: False)
         return schema.model_validate(source)
 
 
@@ -185,6 +185,7 @@ def test_a_column_left_out_of_the_query_is_loaded(book: Book) -> None:
     assert queries
 
 
+@pytest.mark.patches
 @pytest.mark.parametrize("schema", SCHEMAS)
 def test_the_detour_is_only_taken_when_needed(book: Book, detours: list[Any], schema: Any) -> None:
     schema.model_validate(book)

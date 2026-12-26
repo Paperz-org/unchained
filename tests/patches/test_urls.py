@@ -14,7 +14,7 @@ from django.urls.exceptions import Resolver404
 from django.urls.resolvers import RegexPattern, URLResolver
 from django.utils.translation import gettext_lazy, override
 
-from unchained import _resolving
+from unchained._patches.django import urls as urls_patch
 
 
 def view(name: str) -> Any:
@@ -87,8 +87,8 @@ def answer(how: Any, asked: Any, address: str) -> Any:
 
 def same(patterns: Any, address: str) -> Any:
     asked = resolver(patterns)
-    ours, again = (answer(_resolving._resolve, asked, address) for _ in range(2))
-    django = answer(_resolving._django, resolver(patterns), address)
+    ours, again = (answer(urls_patch._resolve, asked, address) for _ in range(2))
+    django = answer(urls_patch._django, resolver(patterns), address)
     assert ours == again == django
     return ours
 
@@ -171,7 +171,7 @@ def test_the_same_route_after_all_the_others(language: str) -> None:
             for address in chosen.choices(PATHS, k=80):
                 found, expected = (
                     answer(how, asked, f"/{address}")
-                    for how, asked in ((_resolving._resolve, ours), (_resolving._django, django))
+                    for how, asked in ((urls_patch._resolve, ours), (urls_patch._django, django))
                 )
                 assert found == expected
 
@@ -254,7 +254,7 @@ def test_a_view_that_is_replaced() -> None:
 def test_a_simple_route_is_found_without_django(monkeypatch: pytest.MonkeyPatch) -> None:
     asked = resolver(PATTERNS)
     first = [asked.resolve(address).func.__name__ for address in ("/books/1", "/v1/x/", "/")]
-    monkeypatch.setattr(_resolving, "_django", None)
+    monkeypatch.setattr(urls_patch, "_django", None)
     assert [asked.resolve(address).func.__name__ for address in ("/books/2", "/v1/y/", "/")] == first
 
 

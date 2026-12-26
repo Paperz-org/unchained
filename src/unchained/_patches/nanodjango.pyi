@@ -4,7 +4,7 @@ from typing import Any
 
 from django.http import HttpRequest, HttpResponse
 
-from .injection import View
+from ..injection import View
 
 class _Decorate:
     def __call__(self, view: View, /) -> View: ...

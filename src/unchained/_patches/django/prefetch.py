@@ -192,10 +192,6 @@ def related(instance: Any, attribute: str) -> list[Any]:
     return list(getattr(instance, attribute).all())
 
 
-def prefetch_lists() -> None:
-    _query.prefetch_one_level = _prefetch
-
-
 def list_of(kind: Any, name: str) -> str | None:
     """An attribute with the related objects, for pydantic to read without a manager for each object."""
     if getattr(kind, name).related_manager_cls.all is not BaseManager.all:
@@ -204,3 +200,7 @@ def list_of(kind: Any, name: str) -> str | None:
     if attribute not in vars(kind):
         setattr(kind, attribute, property(partial(related, attribute=name)))
     return attribute
+
+
+def apply() -> None:
+    _query.prefetch_one_level = _prefetch

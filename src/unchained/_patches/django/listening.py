@@ -1,0 +1,56 @@
+"""Whether the client leaves while a request is answered."""
+
+import asyncio
+import sys
+from collections.abc import Coroutine
+from typing import Any, Self
+
+
+class Listening:
+    """
+    The `TaskGroup` in which Django answers while it waits for the client to leave.
+
+    Its task starts the first time the answer waits for something: nothing is noticed before, with
+    Django's too. Most small answers never do.
+    """
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.answering: Any = asyncio.current_task()
+        self.task: asyncio.Task[None] | None = None
+        self.error: BaseException | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    def create_task(self, listen: Coroutine[Any, Any, None]) -> None:
+        self.listen = listen
+        self.start = self.loop.call_soon(self._start)
+
+    def _start(self) -> None:
+        self.task = self.loop.create_task(self.listen)
+        self.task.add_done_callback(self._left)
+
+    def _left(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) and self.answering:
+            self.error = error
+            self.answering.cancel()
+
+    async def __aexit__(self, kind: object, error: BaseException | None, trace: object) -> None:
+        answering, self.answering = self.answering, None
+        if self.task:
+            self.task.cancel()
+        else:
+            self.start.cancel()
+            self.listen.close()
+        left = self.error if self.error and not answering.uncancel() else None
+        if isinstance(error, asyncio.CancelledError):
+            error = None
+            if not left:
+                return  # the server stops: that cancellation goes on
+        if (left or error) and sys.version_info >= (3, 13) and answering.cancelling():
+            # the server stops and the view went on: it comes again
+            answering.uncancel()
+            answering.cancel()
+        if left:
+            raise BaseExceptionGroup("unhandled errors in a TaskGroup", [left, *filter(None, [error])])

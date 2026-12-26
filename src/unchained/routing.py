@@ -18,9 +18,9 @@ from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
+from . import _patches
 from . import _rows as rows
 from . import _structs as structs
-from ._counting import count_once
 from ._writing import ordinary
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
@@ -215,7 +215,7 @@ def paginate(view_or_class: Any = None, **options: Any) -> Any:
     # imported late: ninja fixes the page sizes when this module is imported
     from ninja import pagination
 
-    count_once(pagination)
+    _patches.apply(_patches.PAGINATION)
     ninja_paginate = pagination.paginate
 
     if inspect.isfunction(view_or_class):

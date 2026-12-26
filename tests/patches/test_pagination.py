@@ -8,14 +8,13 @@ from asgiref.sync import async_to_sync
 from django.db import connection
 from django.db.models import QuerySet
 from django.test.utils import CaptureQueriesContext
-from ninja import pagination
 from ninja.pagination import LimitOffsetPagination, PageNumberPagination
 
 from tests.shelf.models import Author
-from unchained import _counting
+from unchained import _patches
 
 pytestmark = pytest.mark.django_db
-_counting.count_once(pagination)
+_patches.apply(_patches.PAGINATION)
 
 
 class Guessed(QuerySet[Author]):
@@ -121,6 +120,6 @@ def test_a_count_of_ones_own() -> None:
 
 def test_it_is_done_once() -> None:
     before = LimitOffsetPagination.paginate_queryset
-    _counting.count_once(pagination)
+    _patches.apply(_patches.PAGINATION)
     assert LimitOffsetPagination.paginate_queryset is before
     assert not asyncio.iscoroutinefunction(before)

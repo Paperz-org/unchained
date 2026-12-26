@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from unchained._asgi import Listening
+from unchained._patches.django.listening import Listening
 
 
 class Left(Exception):

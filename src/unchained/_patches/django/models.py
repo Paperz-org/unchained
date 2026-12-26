@@ -1,42 +1,20 @@
-"""The objects of Django, made from a row and read by ninja's schemas without a detour when they can."""
+"""The objects of Django, made from a row without a detour when they can."""
 
 from functools import cache
 from inspect import getattr_static
 from typing import Any
 
-from django.conf import LazySettings
 from django.db.models import FileField, Model
 from django.db.models.base import ModelState
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import post_init, pre_init
-from ninja.schema import DjangoGetter
 
 
 @cache
 def is_column(kind: Any, name: str) -> bool:
     """Whether an attribute of a model is a value of its row; a file is given by its address."""
     return any(field.attname == name and not isinstance(field, FileField) for field in kind._meta.concrete_fields)
-
-
-@cache
-def is_plain(schema: Any, kind: Any) -> bool:
-    """
-    Whether pydantic can read `kind` by itself: each field is a column of the model.
-
-    ninja does more for the rest: `resolve_...` methods, relations, files, `Field(alias="author.name")`.
-    """
-    if not issubclass(kind, Model) or schema._ninja_resolvers or schema.model_config.get("extra"):
-        return False
-    if {*schema.__pydantic_decorators__.model_validators} != {"_run_root_validator"}:
-        return False  # the user's own, which may count on what ninja gives
-    read = [field.validation_alias or name for name, field in schema.model_fields.items()]
-    return all(isinstance(name, str) and is_column(kind, name) for name in read)
-
-
-def _new(cls: Any, values: Any, schema: Any, context: Any = None) -> Any:
-    kind: Any = type(values)
-    return values if is_plain(schema, kind) else object.__new__(cls)
 
 
 _from_db: Any = vars(Model)["from_db"].__func__
@@ -86,21 +64,10 @@ def _empty(state: Any) -> None:
         fields_cache.clear()
 
 
-def read_directly() -> None:
-    """
-    For all the schemas, the models and the settings.
-
-    ninja wraps each object it validates in a DjangoGetter, now only when it helps. It stays the
-    class that other packages import.
-    """
-    getter: Any = DjangoGetter
-    getter.__new__ = _new
+def apply() -> None:
     model: Any = Model
     from_db: Any = _new_from_db
     model.from_db = classmethod(from_db)
     state: Any = ModelState
     if "__del__" in vars(ModelState):  # since 6.1
         state.__del__ = _empty
-    # Django checks whether each setting is a method of its lazy object: none is
-    lazy: Any = LazySettings
-    lazy.__getattribute__ = object.__getattribute__

@@ -27,7 +27,9 @@ from pydantic import (
 )
 
 from tests.shelf.models import Author, Book, Tag
-from unchained import API, Schema, Status, _answering, _reading
+from unchained import API, Schema, Status
+from unchained._patches.django import models as models_patch
+from unchained._patches.ninja import output as output_patch
 from unchained.routing import Encoder, Renderer
 from unchained.testing import TestClient
 
@@ -234,13 +236,13 @@ def books() -> list[Book]:
 def by_ninja(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
     """The answers left to ninja."""
     left: list[Any] = []
-    ninja = _answering._ninja
+    ninja = output_patch._ninja
 
     def counted(*args: Any) -> Any:
         left.append(args)
         return ninja(*args)
 
-    monkeypatch.setattr(_answering, "_ninja", counted)
+    monkeypatch.setattr(output_patch, "_ninja", counted)
     yield left
 
 
@@ -252,7 +254,7 @@ def answers(response: Any, view: Callable[[], Any], api: API | None = None, **op
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "_for", lambda *_: None)
+                patched.setattr(output_patch, "_for", lambda *_: None)
             answer = TestClient(api).get("/")
             found.append((answer.status_code, json.loads(answer.content), answer["Content-Type"]))
     return found
@@ -321,11 +323,11 @@ def test_a_manager_that_does_more_is_asked(by_ninja: list[Any]) -> None:
 
 def test_a_state_is_emptied_for_the_garbage_collector() -> None:
     state: Any = models.base.ModelState()
-    _reading._empty(state)
+    models_patch._empty(state)
     assert "fields_cache" not in vars(state)
     kept = state.fields_cache
     kept["author"] = Author()
-    _reading._empty(state)
+    models_patch._empty(state)
     assert kept == {}
 
 
@@ -481,7 +483,7 @@ def test_the_same_errors(books: list[Book], many: bool) -> None:
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "_for", lambda *_: None)
+                patched.setattr(output_patch, "_for", lambda *_: None)
             with pytest.raises(Exception) as error:
                 TestClient(api).get("/")
         found.append((type(error.value), str(error.value)))
@@ -545,7 +547,7 @@ def state(made: Any) -> Any:
 
 def both(kind: Any, values: tuple[Any, ...], names: list[str] | None = None) -> tuple[Any, Any]:
     names = names or [field.attname for field in kind._meta.concrete_fields]
-    return kind.from_db("default", names, values), _reading._from_db(kind, "default", names, values)
+    return kind.from_db("default", names, values), models_patch._from_db(kind, "default", names, values)
 
 
 def test_an_object_is_the_one_django_makes(books: list[Book]) -> None:
@@ -630,7 +632,7 @@ def test_models_that_do_more_keep_it() -> None:
     ]
     plain = state(both(model("Usual", models.Model), (1, "a"))[0])
     for kind in kinds:
-        assert _reading.columns(kind) is None
+        assert models_patch.columns(kind) is None
         made, expected = both(kind, (1, "a"))
         assert state(made) == state(expected)
         assert state(made)[1:] != plain[1:], kind
@@ -665,7 +667,7 @@ def test_inherited_columns() -> None:
         class Meta:
             app_label = "shelf"
 
-    assert _reading.columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
+    assert models_patch.columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
     made, expected = both(Bar, (1, "a", 1, 3))
     assert state(made) == state(expected)
 
@@ -703,7 +705,7 @@ def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
 def read(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Which way each answer took."""
     ways: list[str] = []
-    usual: Any = _answering._for
+    usual: Any = output_patch._for
 
     def followed(way: str, validate: Any) -> Any:
         def validated(*asked: Any, **options: Any) -> Any:
@@ -719,7 +721,7 @@ def read(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         row = direct.row and (followed("row", direct.row[0]), direct.row[1])
         return values, direct._replace(validate=followed("object", direct.validate), row=row)
 
-    monkeypatch.setattr(_answering, "_for", found)
+    monkeypatch.setattr(output_patch, "_for", found)
     return ways
 
 
@@ -776,7 +778,7 @@ def test_a_model_or_a_schema_that_does_more_has_its_object() -> None:
         def model_post_init(self, context: Any) -> None:
             self.name += " late"
 
-    direct: Any = _answering._direct
+    direct: Any = output_patch._direct
     assert direct(Author_, False, Author).row is not None
     assert direct(Author_, False, Asked).row is None
     assert direct(Late, False, Author).row is None

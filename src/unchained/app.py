@@ -5,10 +5,12 @@ from functools import partial, wraps
 from typing import Any, Generic
 
 from django.core.exceptions import ImproperlyConfigured
+from django.core.handlers.asgi import ASGIHandler
 from django.http import HttpRequest
 
 from . import context
-from ._nanodjango import Django
+from ._patches import ARE_ON
+from ._patches.nanodjango import Django
 from ._settings import read_again
 from .admin import UnchainedAdmin
 from .asyncdb.scopes import install
@@ -109,9 +111,14 @@ class Unchained(API, Django, Generic[StateT, SettingsT]):
     async def asgi(self, scope: Message, receive: Receive, send: Send, is_prod: bool = True) -> None:
         if self._application is None:
             self._pre_xsgi(is_prod)
-            from ._asgi import Handler  # needs Django to be set up
+            handler: ASGIHandler
+            if ARE_ON:
+                from ._patches.django.handler import Handler  # needs Django to be set up
 
-            self._application = Lifespan(self._handler(Handler()), self._lifespan)
+                handler = Handler()
+            else:
+                handler = ASGIHandler()
+            self._application = Lifespan(self._handler(handler), self._lifespan)
         await self._application(scope, receive, send)
 
     def wsgi(self, environ: dict[str, Any], start_response: Any, is_prod: bool = True) -> Any:

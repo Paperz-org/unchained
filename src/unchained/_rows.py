@@ -13,7 +13,9 @@ from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from ninja import Schema
 
-from ._reading import columns, is_column, is_plain
+from ._patches import ARE_ON
+from ._patches.django.models import columns, is_column
+from ._patches.ninja.schemas import is_plain
 from ._structs import Struct, is_struct
 
 
@@ -80,7 +82,7 @@ def listed(response: Any) -> Any:
 
 def can_read(result: Any, kind: Any) -> bool:
     """Whether `read` gives what the objects of this query would."""
-    if kind is None or not isinstance(result, QuerySet) or not _is_usual(type(result)):
+    if not ARE_ON or kind is None or not isinstance(result, QuerySet) or not _is_usual(type(result)):
         return False
     asked, state = result.query, vars(result)
     if (

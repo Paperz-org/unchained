@@ -16,7 +16,7 @@ from django.core.files.uploadhandler import (
 )
 from django.http.multipartparser import MultiPartParser, Parser
 
-from unchained import _uploading
+from unchained._patches.django import uploads as uploads_patch
 
 EDGE = 64 * 1024
 
@@ -88,7 +88,7 @@ def parsed(body: bytes, stops: bool = False, source: Callable[[bytes], Any] = io
 def same(body: bytes, stops: bool = False) -> Any:
     ours = parsed(body, stops)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Parser, "__iter__", _uploading._cut)
+        patch.setattr(Parser, "__iter__", uploads_patch._cut)
         django = parsed(body, stops)
     assert ours == django
     return ours
@@ -196,13 +196,13 @@ def test_what_is_on_the_disk_is_left_to_django(monkeypatch: pytest.MonkeyPatch) 
         return source
 
     used: list[int] = []
-    cut = _uploading._cut
+    cut = uploads_patch._cut
 
     def counted(parser: Any) -> Any:
         used.append(1)
         return cut(parser)
 
-    monkeypatch.setattr(_uploading, "_cut", counted)
+    monkeypatch.setattr(uploads_patch, "_cut", counted)
     body = file("f", b"x" * 1000) + END
     assert parsed(body, source=spooled(10_000)) == parsed(body, source=io.BytesIO)
     assert used == []
@@ -247,14 +247,14 @@ def test_headers_as_django_reads_them() -> None:
     chosen, read_here = random.Random(1), 0
     for _ in range(20_000):
         header = headers(chosen)
-        read_here += _uploading._is_usual(header) is not None
-        assert outcome(_uploading._header, header) == outcome(_uploading._parameters, header), header
+        read_here += uploads_patch._is_usual(header) is not None
+        assert outcome(uploads_patch._header, header) == outcome(uploads_patch._parameters, header), header
     assert read_here > 1000
 
 
 @pytest.mark.parametrize("header", ["", None, "a/b", 'form-data; name="' + "a" * 20_000 + '"', "a;" + " b=c;" * 5000])
 def test_headers_left_to_django(header: Any) -> None:
-    assert outcome(_uploading._header, header) == outcome(_uploading._parameters, header)
+    assert outcome(uploads_patch._header, header) == outcome(uploads_patch._parameters, header)
 
 
 @pytest.mark.parametrize(
@@ -266,5 +266,5 @@ def test_headers_left_to_django(header: Any) -> None:
     ],
 )
 def test_the_headers_of_browsers_are_read_here(header: str) -> None:
-    assert _uploading._is_usual(header)
-    assert _uploading._header(header) == _uploading._parameters(header)
+    assert uploads_patch._is_usual(header)
+    assert uploads_patch._header(header) == uploads_patch._parameters(header)

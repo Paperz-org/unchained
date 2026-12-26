@@ -17,6 +17,8 @@ Where things are:
 | `app.py` | `Unchained`: Django in one file, with the API, the state and the lifespan |
 | `settings.py`, `context.py` | Where settings come from; the app, state and settings dependencies |
 | `cli.py` | The commands |
+| `_patches/` | What is replaced in Django, ninja, asgiref and nanodjango, by library: [the list](patches.md) |
+| `_rows.py`, `_structs.py`, `_writing.py` | Lists answered from rows, msgspec's structs, ordinary data as JSON |
 | `asyncdb/` | Django's ORM on async drivers. It imports nothing from the rest, to become a project of its own |
 
 `tests/test_docs.py` runs the examples of these pages and checks what `curl` answers. `tests/test_shop.py` runs
@@ -31,5 +33,11 @@ POSTGRESQL=postgres@127.0.0.1:5432 MYSQL=root@127.0.0.1:3306 uv run pytest tests
 It runs PostgreSQL with each driver, asyncpg only if it is installed. `PGBOUNCER=host:port`, in transaction mode in
 front of the same server, adds the tests of a pooler.
 
-`app.py` uses private parts of nanodjango, which is why its minor version is pinned. `asyncdb` builds on the
+`tests/patches/` has the tests of what is replaced. The others pass without it too:
+
+```bash
+UNCHAINED_PATCHES=0 uv run pytest
+```
+
+`_patches` uses private parts of Django and nanodjango, which is why their minor versions are limited. `asyncdb` builds on the
 adapters of SQLAlchemy for async drivers, pinned for the same reason.

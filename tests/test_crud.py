@@ -160,6 +160,7 @@ def test_own_schemas(author: Author) -> None:
     assert api.patch(f"/books/{book.pk}", json={"title": "Two"}).json() == {"title": "Two"}
 
 
+@pytest.mark.patches
 def test_objects_shown_inside_others_do_not_cost_a_query_each(django_assert_num_queries: Any) -> None:
     class Named(Schema):
         id: int
