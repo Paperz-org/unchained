@@ -57,7 +57,7 @@ dev = [
     "ruff>=0.11.2",
     "ty>=0.0.1a13",
     "pytest-asyncio>=1",
-    "unchained[postgresql,mysql]",
+    "unchained[asyncpg,mysql]",
     { include-group = "popular" },
 ]
 # Django packages the tests use
