@@ -10,8 +10,7 @@ is made for it. SQL written by hand is not, as in `interval %s`: psycopg writes 
 """
 
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from functools import lru_cache
 from importlib import import_module
@@ -112,12 +111,19 @@ def _error(error: BaseException) -> psycopg.Error:
     return psycopg.OperationalError(str(error))
 
 
-@contextmanager
-def _errors() -> Generator[None]:
-    try:
-        yield
-    except (asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError, OSError, ValueError) as error:
-        raise _error(error) from error
+class _Errors:
+    """What asyncpg raises, as psycopg does."""
+
+    kinds = (asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError, OSError, ValueError)
+
+    def __enter__(self) -> None: ...
+
+    def __exit__(self, kind: object, error: BaseException | None, trace: object) -> None:
+        if error is not None and isinstance(error, self.kinds):
+            raise _error(error) from error
+
+
+_errors = _Errors()
 
 
 # parameters
@@ -399,7 +405,7 @@ class Connection:
     @bridged
     def _end(self, how: str) -> None:
         if self.real.is_in_transaction():
-            with _errors():
+            with _errors:
                 wait(self.real.execute(how))
 
     def commit(self) -> None:
@@ -416,7 +422,7 @@ class Connection:
 
     # parameters
 
-    def _cast(self, value: Any, tx: Any) -> tuple[Any, str]:
+    def _cast(self, value: Any) -> tuple[Any, str]:
         """A parameter, and the type to tell."""
         found = _CASTS.get(type(value))
         if found is _of_datetime and value.tzinfo and self.timezone is not UTC:
@@ -426,7 +432,7 @@ class Connection:
             if type(value) is str and "\x00" in value:
                 raise psycopg.DataError("PostgreSQL text fields cannot contain NUL (0x00) bytes")
             return value, cast
-        dumper = tx.get_dumper(value, PyFormat.TEXT)
+        dumper = Transformer(self).get_dumper(value, PyFormat.TEXT)
         data = dumper.dump(value)
         text = None if data is None else bytes(data).decode()
         if not (known := self.adapters.types.get(dumper.oid) if dumper.oid else None):
@@ -436,9 +442,7 @@ class Connection:
 
     async def _bind(self, query: str, params: Any) -> tuple[str, list[Any]]:
         """The query with numbered parameters."""
-        tx = Transformer(self)
-        params = [value.obj if type(value) is psycopg.Binary else value for value in params]
-        bound = [self._cast(value, tx) for value in params]
+        bound = [self._cast(value.obj if type(value) is psycopg.Binary else value) for value in params]
         key = query, tuple(cast for _, cast in bound)
         found = self._typed.get(key)
         if found is None:
@@ -626,7 +630,7 @@ class Cursor:
         if self.closed:
             raise psycopg.InterfaceError("the cursor is closed")
         connection = self.connection
-        with _errors():
+        with _errors:
             if is_typed and params is not None and type(query) is str and type(params) in (tuple, list):
                 return [wait(connection.bound(query, params))]
             return wait(connection.written(connection.literal(query, params), is_constant=not params))
@@ -714,7 +718,7 @@ class Stream(Streaming, Cursor):
 
     @bridged
     def _read(self, size: int | None) -> list[tuple[Any, ...]]:
-        with _errors():
+        with _errors:
             count = "ALL" if size is None else size
             found = wait(self.connection.ask(f"FETCH FORWARD {count} FROM {self.quoted}", (), is_cached=False))
         self._show([found])
@@ -728,7 +732,7 @@ class Stream(Streaming, Cursor):
         real = self.connection.real
         if self.is_open and not self.wrapper.is_broken and not real.is_closed():
             self.is_open = False
-            with _errors():
+            with _errors:
                 # one in a transaction that failed is gone
                 if self.connection.info.transaction_status == TransactionStatus.IDLE or self.wrapper.is_usable():
                     wait(real.execute(f"CLOSE {self.quoted}"))
@@ -748,7 +752,7 @@ class _Copy:
 
     @bridged
     def __enter__(self) -> Self:
-        with _errors():
+        with _errors:
             wait(self.connection.begin())
             if not self.is_in:
                 wait(self.connection.real._protocol.copy_out(self.statement, self._keep, None))
@@ -764,7 +768,7 @@ class _Copy:
         if not self.is_in:
             return
         self.data.append(self.formatter.end())
-        with _errors():
+        with _errors:
             if kind is None:
                 wait(self.connection.real._protocol.copy_in(self.statement, self._given(), None, None, None, None))
 
@@ -826,7 +830,7 @@ def connect(params: dict[str, Any], session: str, is_pooled: bool) -> Connection
         "timeout": float(params["connect_timeout"]) if params.get("connect_timeout") else None,
     }
     try:
-        with _errors():
+        with _errors:
             real = wait(
                 asyncpg.connect(
                     f"postgresql://?{urlencode(query)}",
