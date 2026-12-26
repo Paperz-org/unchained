@@ -1,24 +1,35 @@
 [project]
 name = "unchained"
 dynamic = ["version"]
-description = "Modern, developer-friendly and velocity oriented Python web framework based on Django."
+description = "Django's engine with FastAPI's interface."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "uvicorn>=0.34.0",
-    "fast-depends>=2.4.12",
-    "django-jazzmin>=3.0.1",
-    "typer>=0.15.2",
-    "tomli>=2.2.1",
-    "pydantic>=2.6.1",
+    # its fixes for sync code around async views, see _asgi.py
+    "asgiref>=3.14",
+    "django-jazzmin>=4",
+    "django-ninja>=1.8,<2",
+    # the app builds on parts of nanodjango that are not public
+    "nanodjango>=0.18,<0.19",
     "pydantic-settings>=2.8.1",
-    "penta>=0.4.0",
+    # its greenlets, async drivers and pool, for Django's ORM: see asyncdb, which builds on its adapters
+    "sqlalchemy[asyncio]>=2.1,<2.2",
+    "typing-extensions>=4.12",
+    # standard: without uvloop and httptools, it answers about a third less requests
+    "uvicorn[standard]>=0.37.0",
 ]
 
 authors = [
     { name = "Paul Brochard", email = "paul.brochard96@gmail.com" },
     { name = "Maxime De Pachtere", email = "maxime.depachtere@gmail.com" },
 ]
+
+[project.optional-dependencies]
+postgresql = ["psycopg[binary,pool]>=3.2"]
+# faster than psycopg in async code; the adapter uses private parts of both
+asyncpg = ["unchained[postgresql]", "asyncpg>=0.32,<0.33", "psycopg>=3.3,<3.4"]
+mysql = ["aiomysql>=0.3", "cryptography"]
+msgspec = ["msgspec>=0.20"]
 
 [project.scripts]
 unchained = "unchained.cli:main"
@@ -32,19 +43,47 @@ where = ["src"]
 include = ["unchained*"]
 
 [tool.setuptools.package-data]
-ninja = ["templates/**/*"]
+unchained = ["py.typed", "*.pyi", "templates/*.html"]
 
 [dependency-groups]
 dev = [
-    "django-stubs[compatible-mypy]>=5.1.3",
-    "ipython>=9.0.2",
-    "mypy>=1.15.0",
-    "pdbpp>=0.10.3",
+    "django-stubs>=5.2",
+    "mypy>=1.18",
+    "pyright>=1.1.400",
     "pytest>=8.3.5",
+    "httpx>=0.28",
+    "pytest-cov>=7",
+    "pytest-django>=4.11",
+    "pytest-xdist>=3.6",
     "ruff>=0.11.2",
-    "pdbpp>=0.10.3",
-    "pytest-asyncio>=0.26.0",
     "ty>=0.0.1a13",
+    "pytest-asyncio>=1",
+    "unchained[asyncpg,msgspec,mysql]",
+    { include-group = "popular" },
+]
+# Django packages the tests use
+popular = [
+    "django-cors-headers>=4.9.0",
+    "whitenoise>=6.12.0",
+    "django-debug-toolbar>=9.0.0",
+    "django-extensions>=4.1",
+    "django-allauth>=65.23.3",
+    "djangorestframework>=3.18.3",
+    "django-filter>=26.2",
+    "django-import-export>=4.4.8",
+    "django-simple-history>=3.13.0",
+    "django-guardian>=3.5.4",
+    "django-taggit>=7.0.0",
+    "django-mptt>=0.25.0",
+    "django-storages>=1.14.6",
+    "django-ninja-jwt>=5.4.5",
+    "django-axes>=9.1.1",
+    "django-htmx>=1.29.0",
+    "channels>=4.3.2",
+    "django-reversion>=6.5.2",
+    "django-modeltranslation>=0.20.6",
+    "django-model-utils>=5.0.0",
+    "django-polymorphic>=4.11.7",
 ]
 doc = [
     "mkdocs==1.6.1",
@@ -59,12 +98,56 @@ doc = [
 ]
 
 [tool.mypy]
-files = ["src/unchained"]
-exclude = ["src/unchained/ninja", "src/unchained/ninja_crud"]
+strict = true
+files = ["src/unchained", "tests", "examples"]
+# the tests from before the rewrite
+exclude = ["^tests/(functional|integration|unit|utils)/"]
+
+[[tool.mypy.overrides]]
+module = ["nanodjango.*", "aiomysql.*", "MySQLdb.*", "pymysql.*"]
+ignore_missing_imports = true
+
+# adapters between classes of SQLAlchemy and Django, which are not all typed
+[[tool.mypy.overrides]]
+module = "unchained.asyncdb.*"
+disallow_untyped_calls = false
+
+[tool.pyright]
+include = ["src/unchained", "examples"]
+venvPath = "."
+venv = ".venv"
 
 [tool.ruff]
 line-length = 120
-exclude = ["src/unchained/ninja", "src/unchained/ninja_crud"]
+# the tests from before the rewrite, kept as they were
+extend-exclude = ["tests/functional", "tests/integration", "tests/unit", "tests/utils"]
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B008", "S102"]
+"**/migrations/*" = ["RUF012"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+DJANGO_SETTINGS_MODULE = "tests.settings"
+pythonpath = ["."]
+addopts = "-n 3"
+
+[tool.coverage.run]
+source = ["unchained"]
+branch = true
+patch = ["subprocess"]
+# no `concurrency = ["greenlet"]`: it sometimes freezes a program with many threads. Before Python 3.14, some lines
+# that follow a wait on the database are then not counted, though they run
+sigterm = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError"]
 
 [tool.setuptools_scm]
 version_scheme = "guess-next-dev"

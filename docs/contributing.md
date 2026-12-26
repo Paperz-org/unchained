@@ -1,93 +1,35 @@
-# Contributing to Unchained
-
-!!! quote "Community Driven"
-    We welcome contributions to Unchained! This guide will help you get started with contributing to the project.
-
-## Development Setup
-
-=== "Step 1: Clone the repository"
-    ```bash
-    git clone git@github.com:yourusername/unchained.git
-    cd unchained
-    ```
-
-=== "Step 2: Create a virtual environment"
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # On Windows: venv\Scripts\activate
-    ```
-
-=== "Step 3: Install dependencies"
-    ```bash
-    pip install -e ".[dev]"
-    ```
-
-!!! tip "Virtual Environment"
-    Always use a virtual environment to avoid conflicts with other projects or system-wide Python packages.
-
-## Running Tests
-
-Use pytest to verify that your changes don't break existing functionality:
+# Contributing
 
 ```bash
-pytest
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+uv run mypy && uv run pyright && uv run ty check src examples
 ```
 
-## Code Style
+Where things are:
 
-Unchained uses `ruff` for code formatting and linting:
+| File | Role |
+| --- | --- |
+| `injection.py` | Shows ninja one signature for a view and its dependencies, then resolves them |
+| `routing.py` | `API` and `Router`: ninja's, with injection |
+| `crud.py` | The endpoints of a model: ninja's schemas, Django's model forms |
+| `app.py` | `Unchained`: Django in one file, with the API, the state and the lifespan |
+| `settings.py`, `context.py` | Where settings come from; the app, state and settings dependencies |
+| `cli.py` | The commands |
+| `asyncdb/` | Django's ORM on async drivers. It imports nothing from the rest, to become a project of its own |
 
-| Command | Description |
-| ------- | ----------- |
-| `ruff format src tests` | Format code according to project style |
-| `ruff check src tests` | Check code for style and error issues |
+`tests/test_docs.py` runs the examples of these pages and checks what `curl` answers. `tests/test_shop.py` runs
+the larger example in development and in production.
 
-## Contribution Workflow
+`tests/test_asyncdb.py` needs database servers, and skips those it is not given (not in the CI):
 
-:material-git: **Step 1**: Create a new branch
 ```bash
-git checkout -b feature/your-feature-name
+POSTGRESQL=postgres@127.0.0.1:5432 MYSQL=root@127.0.0.1:3306 uv run pytest tests/test_asyncdb.py
 ```
 
-:material-code-tags: **Step 2**: Make your changes
-```bash
-# Write your code and tests
-```
+It runs PostgreSQL with each driver, asyncpg only if it is installed. `PGBOUNCER=host:port`, in transaction mode in
+front of the same server, adds the tests of a pooler.
 
-:material-source-commit: **Step 3**: Commit your changes
-```bash
-git add .
-git commit -m "Add your feature or fix description"
-```
-
-:material-upload: **Step 4**: Push your changes
-```bash
-git push origin feature/your-feature-name
-```
-
-:material-source-pull: **Step 5**: Create a pull request on GitHub
-
-!!! success "Good Pull Requests"
-    - Have a clear purpose and description
-    - Include tests for new functionality
-    - Update documentation as needed
-    - Follow the code style guidelines
-    - Address one concern or feature at a time
-
-## Documentation
-
-When making documentation changes:
-
-1. Edit markdown files in the `docs/` directory
-2. Run the documentation server to preview changes:
-   ```bash
-   mkdocs serve
-   ```
-3. Visit http://127.0.0.1:8001 in your browser
-
-## Getting Help
-
-If you have questions or need help:
-
-- :octicons-issue-opened-16: Open an issue on GitHub
-- :fontawesome-brands-github: Check existing issues and discussions
+`app.py` uses private parts of nanodjango, which is why its minor version is pinned. `asyncdb` builds on the
+adapters of SQLAlchemy for async drivers, pinned for the same reason.

@@ -1,9 +1,14 @@
 import os
+from pathlib import Path
 
-# the test suite builds one app per test: they all share the same urls namespace, which
-# penta otherwise refuses (`Penta(..., urls_namespace=...)` is how apps are told apart)
-os.environ.setdefault("PENTA_SKIP_REGISTRY", "yes")
+import pytest
 
-from .functional.fixtures import app, async_test_client, test_client  # noqa: E402
+# every test module builds its own API
+os.environ["NINJA_SKIP_REGISTRY"] = "yes"
 
-__all__ = ["app", "async_test_client", "test_client"]
+RUN_APART = {"functional", "integration", "unit", "asyncdb"}
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """These set Django up themselves: test_apps.py and test_asyncdb.py run them, without pytest-django."""
+    return True if collection_path.name in RUN_APART and config.pluginmanager.hasplugin("django") else None

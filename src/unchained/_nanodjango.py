@@ -1,0 +1,127 @@
+"""
+nanodjango, without its limit of one app per process.
+
+Django has one set of settings, models and admin per process: the first app sets it up, the
+next ones share it. Each has its own urls. nanodjango has no types: see the stub.
+"""
+
+import sys
+from contextlib import contextmanager
+from threading import RLock
+from types import ModuleType
+
+import nanodjango
+from django.apps import apps
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from nanodjango import app as internals
+from nanodjango import app_meta
+
+# this plugin only serves nanodjango's `convert`, and loads `black` in each server
+sys.modules.setdefault("nanodjango.contrib.django_ninja", ModuleType("nanodjango.contrib.django_ninja"))
+
+_lock = RLock()
+_missing = object()
+
+
+class Django(nanodjango.Django):
+    _first = None
+
+    def __init__(self, asked, **django):
+        type(self)._instantiated = False  # let the next one in
+        first = Django._first
+        if first is None:
+            super().__init__(**django)
+            self._asked = asked
+            self._urls = internals.urlpatterns
+            Django._first = self
+            return
+
+        app_meta._app_module = first.app_module
+        for name, value in asked.items():
+            if first._asked.get(name, _missing) != value and getattr(settings, name, _missing) != value:
+                raise ImproperlyConfigured(f"{name}: Django's settings are shared, give them to the first app")
+        for name in ("app_name", "app_module", "app_path", "pm", "_settings", "_templates", "_templatetag"):
+            setattr(self, name, getattr(first, name))
+        self._routes = {}
+        self._prepared = False
+        self._urls = []
+
+    def _config(self, _settings):
+        try:
+            super()._config(_settings)
+        except ImproperlyConfigured as error:
+            if "AUTH_USER_MODEL refers to" not in str(error):
+                raise
+            raise ImproperlyConfigured(
+                f"{settings.AUTH_USER_MODEL}: Django needs the user model before this file declares its own. "
+                "Put it in an app, listed in EXTRA_APPS"
+            ) from error
+
+    @contextmanager
+    def _own_urls(self):
+        """nanodjango adds the urls to a global: ours, in here."""
+        with _lock:
+            before, internals.urlpatterns = internals.urlpatterns, self._urls
+            try:
+                yield
+            finally:
+                internals.urlpatterns = before
+
+    def route(self, pattern, include=None, **options):  # pyright: ignore[reportIncompatibleMethodOverride]
+        with self._own_urls():
+            register = super().route(pattern, include, **options)
+
+        def decorate(view):
+            with self._own_urls():
+                return register(view)
+
+        return decorate
+
+    def _prepare(self, is_prod=False):
+        with self._own_urls():
+            # removed by the first app that is prepared, when there are no models
+            settings.MIGRATION_MODULES.setdefault(self.app_name, f"{self.app_name}.migrations")
+            super()._prepare(is_prod)
+        config = apps.get_app_config(self.app_name)
+        if config.models:
+            # without it, Django gives no permissions to the models
+            config.models_module = sys.modules[self.app_name]
+
+    def mark_async(self):
+        # not on the class, which the other apps share
+        self._has_async_view = True
+
+    @property
+    def has_async(self):
+        # one server for all: the views never change it
+        return True
+
+    def serve(self, host=None, username=None, password=None):
+        import uvicorn
+
+        self._prepare(is_prod=True)
+        host, port = self._prestart(host, username=username, password=password)
+        uvicorn.run(
+            f"{self.app_name}:{self.instance_name}",
+            host=host,
+            port=port,
+            interface="asgi3",
+            # uvicorn's 5 seconds count the start of a process too: a slow machine killed each one before its end
+            timeout_worker_healthcheck=30,
+        )
+
+    def _handler(self, handler):
+        """Django's handler, answering with the urls of this app."""
+        if self is not Django._first:
+            urls = ModuleType("urls")
+            vars(urls)["urlpatterns"] = self._urls
+            kind = handler.request_class
+
+            def request(*args):
+                made = kind(*args)
+                made.urlconf = urls
+                return made
+
+            handler.request_class = request
+        return handler

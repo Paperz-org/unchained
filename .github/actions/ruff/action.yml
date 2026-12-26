@@ -8,4 +8,4 @@ runs:
 
     - name: Lint with Ruff
       shell: bash
-      run: uv run ruff check .
+      run: uv run ruff check . && uv run ruff format --check .

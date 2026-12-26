@@ -1,0 +1,328 @@
+"""Lists answered without objects: the same answers, and objects wherever they matter."""
+
+import asyncio
+import datetime
+from collections.abc import Callable, Iterator
+from typing import Any
+from uuid import UUID
+
+import msgspec
+import pytest
+from django.db import connection, models
+from django.db.models import F, QuerySet
+from django.db.models.signals import post_init
+from django.test.utils import CaptureQueriesContext, isolate_apps
+from pydantic import Field, field_validator
+
+from tests.shelf.models import Author, Book, Scan, Tag
+from unchained import API, Schema, Status, _rows, paginate
+from unchained.testing import TestAsyncClient, TestClient
+
+pytestmark = pytest.mark.django_db
+
+
+class Title(Schema):
+    title: str
+    in_print: bool
+
+
+class Whole(Schema):
+    id: UUID
+    title: str
+    author_id: int
+    in_print: bool
+    extra: dict[str, Any]
+    secret: str
+    added: datetime.datetime
+
+
+class Renamed(Schema):
+    name: str = Field(alias="title")
+
+
+class Louder(Schema):
+    title: str
+
+    @field_validator("title")
+    @classmethod
+    def louder(cls, value: str) -> str:
+        return value.upper()
+
+
+class TitleStruct(msgspec.Struct):
+    title: str
+    in_print: bool
+
+
+class RenamedStruct(msgspec.Struct, rename="camel"):
+    title: str
+    in_print: bool
+    id: UUID
+
+
+@pytest.fixture
+def books() -> list[Book]:
+    author = Author.objects.create(name="Ann")
+    return [
+        Book.objects.create(title=f"Book {number}", author=author, in_print=number % 2 == 0, extra={"n": number})
+        for number in range(4)
+    ]
+
+
+@pytest.fixture
+def used(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    seen: list[bool] = []
+    can_read = _rows.can_read
+
+    def spy(result: Any, kind: Any) -> bool:
+        seen.append(can_read(result, kind))
+        return seen[-1]
+
+    monkeypatch.setattr(_rows, "can_read", spy)
+    return seen
+
+
+def answers(make: Callable[[], Any], response: Any, **options: Any) -> tuple[Any, Any]:
+    """What rows give, and what objects do."""
+    api = API()
+    api.get("/", response=response, **options)(lambda: make())
+    client = TestClient(api)
+    found = client.get("/").json()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_rows, "can_read", lambda *_: False)
+        return found, client.get("/").json()
+
+
+@pytest.mark.parametrize("kind", [Title, Whole, Renamed, Louder, TitleStruct, RenamedStruct])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: Book.objects.all(),
+        lambda: Book.objects.order_by("-title")[1:3],
+        lambda: Book.objects.order_by("secret", "added"),
+        lambda: Book.objects.filter(author__name="Ann", in_print=True),
+        lambda: Book.objects.exclude(title="Book 1").select_related("author"),
+        lambda: Book.objects.none(),
+        lambda: Book.objects.filter(pk__in=[]),
+        lambda: Author.objects.get().book_set.all(),  # type: ignore[attr-defined]
+        lambda: Book.objects.reverse().using("default"),
+    ],
+)
+def test_the_same_answers(books: list[Book], used: list[bool], kind: Any, make: Callable[[], Any]) -> None:
+    rows, objects = answers(make, list[kind])
+    assert rows == objects
+    assert used == [True]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: Book.objects.only("title"),
+        lambda: Book.objects.defer("secret"),
+        lambda: Book.objects.distinct(),
+        lambda: Book.objects.annotate(more=F("title")),
+        lambda: Book.objects.prefetch_related("tags"),
+        lambda: Book.objects.filter(title="Book 1").union(Book.objects.filter(title="Book 2")),
+        lambda: Book.objects.values("title", "in_print"),
+        lambda: [*Book.objects.all()],
+    ],
+)
+def test_other_queries_are_left_to_django(books: list[Book], used: list[bool], make: Callable[[], Any]) -> None:
+    rows, objects = answers(make, list[Title])
+    assert rows == objects
+    assert used == [False]
+
+
+def test_a_query_already_read_is_not_asked_again(books: list[Book], used: list[bool]) -> None:
+    api = API()
+
+    @api.get("/")
+    def view() -> list[Title]:
+        found = Book.objects.order_by("title")
+        for book in found:
+            book.title += "!"
+        return found  # type: ignore[return-value]
+
+    with CaptureQueriesContext(
+        connection,
+    ) as queries:
+        assert TestClient(api).get("/").json()[0]["title"] == "Book 0!"
+    assert (len(queries), used) == (1, [False])
+
+
+@pytest.mark.parametrize("kind", [Title, TitleStruct])
+def test_only_the_columns_of_the_answer_are_asked(books: list[Book], kind: Any) -> None:
+    api = API()
+    api.get("/", response=list[kind])(lambda: Book.objects.select_related("author"))
+    with CaptureQueriesContext(connection) as queries:
+        TestClient(api).get("/")
+    [asked] = [query["sql"] for query in queries]
+    assert all(name in asked for name in ("title", "in_print"))
+    assert not any(name in asked for name in ("secret", "extra", "author"))
+
+
+class WithAuthor(Schema):
+    title: str
+    author: dict[str, Any] | None = None
+
+
+class Resolved(Schema):
+    title: str
+
+    @staticmethod
+    def resolve_title(book: Book) -> str:
+        return f"{type(book).__name__}: {book.title}"
+
+
+class ScanOut(Schema):
+    image: str
+
+
+class Strict(msgspec.Struct, forbid_unknown_fields=True):
+    title: str
+
+
+class Confusing(msgspec.Struct, rename={"title": "id"}):
+    title: str
+
+
+@pytest.mark.parametrize("kind", [Resolved, Strict, Confusing])
+def test_other_schemas_read_objects(books: list[Book], used: list[bool], kind: Any) -> None:
+    rows, objects = answers(lambda: Book.objects.order_by("title"), list[kind])
+    assert rows == objects
+    assert used == [False]
+
+
+def test_files_read_objects(used: list[bool]) -> None:
+    Scan.objects.create(image="a.png", label="a")
+    rows, objects = answers(lambda: Scan.objects.all(), list[ScanOut])
+    assert rows == objects
+    assert used == [False]
+
+
+def test_signals_need_objects(books: list[Book], used: list[bool]) -> None:
+    def shout(instance: Book, **_: Any) -> None:
+        instance.title = instance.title.upper()
+
+    post_init.connect(shout, sender=Book)
+    try:
+        rows, _ = answers(lambda: Book.objects.order_by("title"), list[Title])
+    finally:
+        post_init.disconnect(shout, sender=Book)
+    assert (rows[0]["title"], used) == ("BOOK 0", [False])
+
+
+@isolate_apps("tests.shelf")
+def test_models_and_querysets_with_code_of_their_own(used: list[bool]) -> None:
+    class Shouting(QuerySet[Any]):
+        def __iter__(self) -> Iterator[Any]:
+            for one in super().__iter__():
+                one.name = one.name.upper()
+                yield one
+
+    class Plain(QuerySet[Any]):
+        def known(self) -> "Plain":
+            return self.exclude(name="")
+
+    class Loud(models.Model):
+        name = models.CharField(max_length=20)
+        objects = Shouting.as_manager()
+        plain = Plain.as_manager()
+
+        class Meta:
+            app_label = "shelf"
+            db_table = Tag._meta.db_table
+
+    class Loaded(models.Model):
+        name = models.CharField(max_length=20)
+
+        class Meta:
+            app_label = "shelf"
+            db_table = Tag._meta.db_table
+
+        @classmethod
+        def from_db(cls, *args: Any, **options: Any) -> Any:
+            made = super().from_db(*args, **options)
+            made.name = "loaded"
+            return made
+
+    class Name(Schema):
+        name: str
+
+    Tag.objects.create(name="a")
+    assert answers(lambda: Loud.objects.all(), list[Name]) == ([{"name": "A"}], [{"name": "A"}])
+    assert answers(lambda: Loaded.objects.all(), list[Name]) == ([{"name": "loaded"}], [{"name": "loaded"}])
+    assert answers(lambda: Loud.plain.known(), list[Name]) == ([{"name": "a"}], [{"name": "a"}])
+    assert used == [False, False, True]
+
+
+@isolate_apps("tests.shelf")
+def test_values_changed_by_their_field(used: list[bool]) -> None:
+    class Upper(models.CharField):
+        def from_db_value(self, value: str, *_: Any) -> str:
+            return value.upper()
+
+    class Changed(models.Model):
+        name = Upper(max_length=20)
+
+        class Meta:
+            app_label = "shelf"
+            db_table = Tag._meta.db_table
+
+    class Name(Schema):
+        name: str
+
+    Tag.objects.create(name="a")
+    assert answers(lambda: Changed.objects.all(), list[Name]) == ([{"name": "A"}], [{"name": "A"}])
+    assert used == [True]
+
+
+def test_options(books: list[Book]) -> None:
+    class Defaults(Schema):
+        title: str
+        secret: str = "hidden"
+
+    for options in ({"exclude_defaults": True}, {"by_alias": True}, {"exclude_unset": True}):
+        rows, objects = answers(lambda: Book.objects.order_by("title"), list[Defaults], **options)
+        assert rows == objects
+
+
+def test_a_wrong_value_is_an_error(books: list[Book]) -> None:
+    class Wrong(Schema):
+        title: int
+
+    api = API()
+    api.get("/", response=list[Wrong])(lambda: Book.objects.all())
+    with pytest.raises(Exception, match="title"):
+        TestClient(api).get("/")
+
+
+def test_other_ways_to_answer(books: list[Book], used: list[bool]) -> None:
+    api = API()
+    api.get("/status", response={200: list[Title], 404: Title})(lambda: Status(200, Book.objects.all()))
+    api.get("/any", response=Any)(lambda: {"count": Book.objects.count()})
+
+    @api.get("/pages")
+    @paginate
+    def pages() -> list[Title]:
+        return Book.objects.order_by("title")  # type: ignore[return-value]
+
+    client = TestClient(api)
+    assert len(client.get("/status").json()) == 4
+    assert client.get("/any").json() == {"count": 4}
+    assert client.get("/pages?limit=2").json()["count"] == 4
+    assert used == [False, False, False]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("kind", [Title, TitleStruct])
+def test_async_views(books: list[Book], used: list[bool], kind: Any) -> None:
+    api = API()
+
+    @api.get("/", response=list[kind])
+    async def view() -> Any:
+        return Book.objects.order_by("title")
+
+    answer = asyncio.run(TestAsyncClient(api).get("/"))
+    assert [book["title"] for book in answer.json()] == [f"Book {number}" for number in range(4)]
+    assert used == [True]

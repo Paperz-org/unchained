@@ -1,5 +1,5 @@
 site_name: Unchained
-site_description: Modern, high-performance Python web framework based on Django Ninja with FastDepends
+site_description: Django's engine with FastAPI's interface
 site_url: https://unchained-framework.org
 repo_url: https://github.com/Paperz-org/unchained
 repo_name: Unchained
@@ -79,10 +79,12 @@ extra:
 
 nav:
   - Home: index.md
-  - Dependency Injection: dependency-injection/intro.md
-  - CRUD Operations: crud/customizing.md
-  - Advanced Topics:
-    - Middleware: advanced/middleware.md
-    - Response Handling: advanced/custom-responses.md
-    - Authentication: advanced/authentication.md
-  - Contributing: contributing.md 
+  - Dependency injection: injection.md
+  - CRUD: crud.md
+  - Settings, state and lifespan: app.md
+  - Database: database.md
+  - Faster JSON: msgspec.md
+  - Commands: commands.md
+  - Django apps and deployment: project.md
+  - Testing: testing.md
+  - Contributing: contributing.md

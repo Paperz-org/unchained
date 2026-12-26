@@ -1,9 +1,9 @@
 from typing import Any, Callable, Dict, Tuple
 from unittest.mock import Mock
 
-from penta.testing import TestAsyncClient as PentaAsyncTestClient
-from penta.testing import TestClient as PentaTestClient
-from penta.testing.client import PentaResponse
+from unchained.testing import TestAsyncClient as PentaAsyncTestClient
+from unchained.testing import TestClient as PentaTestClient
+from ninja.testing.client import NinjaResponse
 
 
 class UnchainedTestClient(PentaTestClient):
@@ -11,9 +11,9 @@ class UnchainedTestClient(PentaTestClient):
 
 
 class UnchainedAsyncTestClient(PentaAsyncTestClient):
-    async def _call(self, func: Callable, request: Mock, kwargs: Dict) -> PentaResponse:
+    async def _call(self, func: Callable, request: Mock, kwargs: Dict) -> NinjaResponse:
         res = await func(request, **kwargs)
-        return PentaResponse(res)
+        return NinjaResponse(res)
 
     def _resolve(self, method: str, path: str, data: Dict, request_params: Any) -> Tuple[Callable, Mock, Dict]:
         url_path = path.split("?")[0].lstrip("/")

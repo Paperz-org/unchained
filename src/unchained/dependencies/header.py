@@ -1,5 +1,3 @@
-"""Header dependency, provided by penta."""
-
-from penta.dependencies.header import Header
+from ..params import Header
 
 __all__ = ["Header"]
