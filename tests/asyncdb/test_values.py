@@ -413,6 +413,7 @@ async def test_the_connection_tells_the_same() -> None:
         info = wrapper.connection.info
         return (
             info.server_version,
+            info.backend_pid > 0,
             info.parameter_status("TimeZone"),
             info.parameter_status("nothing"),
             info.transaction_status,
@@ -848,3 +849,30 @@ async def test_a_reading_by_parts_of_a_cursor() -> None:
             return first, sum(n for (n,) in cursor), cursor.fetchall()
 
     assert "((1,), [(2,), (3,), (4,)])" in await same(ask)
+
+
+@told_types
+async def test_as_many_parameters_as_places_with_types() -> None:
+    def ask(cursor: Any) -> None:
+        cursor.cursor.is_typed = True
+        with pytest.raises(ProgrammingError, match="has 2 placeholders but 1 parameters"):
+            cursor.execute("select %s, %s", [1])
+
+    await run_sync(told, ask)
+
+
+@only_asyncpg
+def test_the_errors_are_those_of_psycopg() -> None:
+    asyncpg = pytest.importorskip("asyncpg")
+    from unchained.asyncdb.postgresql.asyncpg_driver import _error
+
+    for error, kind in (
+        (asyncpg.InterfaceError("connection is closed"), psycopg.OperationalError),
+        (asyncpg.InterfaceError("cannot do that"), psycopg.InterfaceError),
+        (asyncpg.InternalClientError("got lost"), psycopg.InternalError),
+        (asyncpg.UniqueViolationError("twice"), psycopg.errors.UniqueViolation),
+        (TimeoutError(), psycopg.errors.ConnectionTimeout),
+        (ValueError("not a number"), psycopg.DataError),
+        (OSError("no route"), psycopg.OperationalError),
+    ):
+        assert type(_error(error)) is kind

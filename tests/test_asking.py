@@ -2,14 +2,15 @@
 
 import json
 from collections.abc import Iterator
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import pytest
 from ninja.params.models import ParamModel
 from ninja.schema import DjangoGetter
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from unchained import API, File, Form, Path, Query, Router, Schema, UploadedFile
+from tests.shelf.models import Author
+from unchained import API, File, Form, Path, Query, Router, Schema, UploadedFile, _answering, _asking
 from unchained._asking import _resolve
 from unchained.testing import TestClient
 
@@ -248,3 +249,33 @@ def test_all_the_places(way: str) -> None:
 
 def test_it_is_in_place() -> None:
     assert vars(ParamModel)["resolve"].__func__ is _resolve
+
+
+def test_a_schema_that_waits_for_another() -> None:
+    class Waiting(Schema):
+        later: "Later"  # type: ignore[name-defined]  # noqa: F821 - on purpose
+
+    assert _asking._validator(Waiting) is None
+
+
+@pytest.fixture
+def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """One that cannot make a validator without ninja's code."""
+    caches: list[Any] = [_asking._validator, _answering._direct]
+    monkeypatch.setattr(_asking, "_CAN_REBUILD", False)
+    for one in caches:
+        one.cache_clear()
+    yield
+    for one in caches:
+        one.cache_clear()
+
+
+@pytest.mark.django_db
+def test_with_an_older_pydantic(older_pydantic: None) -> None:
+    api = API()
+
+    @api.post("/")
+    def view(thing: Simple) -> list[Tag]:
+        return cast("list[Tag]", [Author.objects.create(name=thing.name)])
+
+    assert TestClient(api).post("/", json={"name": "Ann"}).json() == [{"name": "Ann"}]

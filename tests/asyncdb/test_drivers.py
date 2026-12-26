@@ -105,19 +105,22 @@ async def test_a_database_that_does_not_exist() -> None:
 
 
 async def test_the_role_of_the_connection() -> None:
+    role = f"clerk_{os.getpid()}"  # the server has the same ones for all its databases
+
     def ask() -> Any:
         with connection.cursor() as cursor:
-            cursor.execute("drop role if exists clerk")
-            cursor.execute("create role clerk")
-        used = wrapper({"driver": DRIVER, "assume_role": "clerk"})
+            cursor.execute(f"create role {role}")
+        used = wrapper({"driver": DRIVER, "assume_role": role})
         try:
             with used.cursor() as cursor:
                 cursor.execute("select current_user")
                 return cursor.fetchone()
         finally:
             used.close()
+            with connection.cursor() as cursor:
+                cursor.execute(f"drop role {role}")
 
-    assert await run_sync(ask) == ("clerk",)
+    assert await run_sync(ask) == (role,)
 
 
 @only_asyncpg
