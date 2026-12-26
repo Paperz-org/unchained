@@ -139,7 +139,7 @@ addopts = "-n 3"
 source = ["unchained"]
 branch = true
 patch = ["subprocess"]
-concurrency = ["greenlet", "thread"]
+# no `concurrency = ["greenlet"]`: it counts no more, and sometimes freezes a program with many threads
 sigterm = true
 
 [tool.coverage.report]
