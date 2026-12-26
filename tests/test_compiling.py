@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from django.contrib.auth.models import Group, Permission, User
 from django.db import connection, models
-from django.db.models import Count, F, Q, Value
+from django.db.models import Count, F, FilteredRelation, Q, Value
 from django.db.models.functions import Lower
 from django.test.utils import isolate_apps
 
@@ -102,6 +102,7 @@ def test_what_looks_alike(nothing_written: Any, one: Any, other: Any) -> None:
 
 
 LEFT: list[Any] = [
+    Book.objects.alias(a=FilteredRelation("tags", condition=Q(tags__name="a"))).filter(a__id=1),
     User.objects.annotate(many=Count("groups")),
     User.objects.filter(id=F("id")),
     User.objects.filter(id__in=Group.objects.all()),

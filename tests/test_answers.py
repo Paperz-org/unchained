@@ -13,7 +13,15 @@ from django.db import models
 from django.db.models.signals import post_init, pre_init
 from django.test.utils import isolate_apps
 from ninja.renderers import JSONRenderer
-from pydantic import ConfigDict, Field, computed_field, field_serializer, field_validator, model_serializer
+from pydantic import (
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_serializer,
+)
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema, Status, _answering, _reading
@@ -145,6 +153,46 @@ class Text(Schema):
     pk: Any
 
 
+class Written_(Schema):
+    name: str
+
+    @field_serializer("name")
+    def louder(self, name: str) -> str:
+        return name.upper()
+
+
+class Family(Schema):
+    """A tag has books that have tags..."""
+
+    name: str
+    book_set: "list[Member]"
+
+
+class Member(Schema):
+    tags: list[Family]
+
+
+Family.model_rebuild()
+
+
+class Several(Schema):
+    title: str
+    tags: tuple[Author_, ...]
+
+
+class Inside(Schema):
+    a: list[int | None]
+
+
+class ColumnInside(Schema):
+    extra: Inside  # a schema that is used twice, for a column
+    again: Inside = Field(validation_alias="extra")
+
+
+class NestedWritten(Schema):
+    author: Written_
+
+
 SHORT: list[Any] = [
     Native,
     Dated,
@@ -158,8 +206,8 @@ SHORT: list[Any] = [
     WholeDate,
     ComputedDate,
 ]
-SHORT += [Nested, Tagged, Around]
-LONG: list[Any] = [Deep, Text]
+SHORT += [Nested, Tagged, Around, NestedWritten]
+LONG: list[Any] = [Deep, Text, Several, ColumnInside]
 OPTIONS: list[dict[str, Any]] = [
     {},
     {"by_alias": False},
@@ -173,7 +221,7 @@ OPTIONS: list[dict[str, Any]] = [
 def books() -> list[Book]:
     author = Author.objects.create(name="Ann")
     for title in ("One", 'é "2" \u2028 <b>', "日本 🎉"):
-        book = Book.objects.create(title=title, author=author, extra={"a": [1, None, 2.5]})
+        book = Book.objects.create(title=title, author=author, extra={"a": [1, None, 2]})
         book.tags.set([Tag.objects.create(name=name) for name in ("a", "b")])
     return list(Book.objects.order_by("title"))
 
@@ -235,6 +283,54 @@ def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
         direct, expected = answers(response, view)
         assert direct == expected
         assert len(by_ninja) == 2
+
+
+@isolate_apps("tests.shelf")
+def test_a_manager_that_does_more_is_asked(by_ninja: list[Any]) -> None:
+    class Shown(models.Manager):  # type: ignore[type-arg]
+        def all(self) -> Any:
+            return [leaf for leaf in super().all() if leaf.name != "hidden"]
+
+    class Tree(models.Model):
+        class Meta:
+            app_label = "shelf"
+
+    class Leaf(models.Model):
+        tree = models.ForeignKey(Tree, models.CASCADE, related_name="leaves")
+        name = models.CharField(max_length=9)
+        objects = Shown()
+
+        class Meta:
+            app_label = "shelf"
+
+    class WithLeaves(Schema):
+        leaves: list[Author_]
+
+    tree: Any = Tree(id=1)
+    found = tree.leaves.none()
+    found._result_cache = [Leaf(name="hidden"), Leaf(name="seen")]
+    tree._prefetched_objects_cache = {"leaves": found}
+    direct, expected = answers(WithLeaves, lambda: tree)
+    assert direct == expected
+    assert direct[1] == {"leaves": [{"name": "seen"}]}
+
+
+def test_a_state_is_emptied_for_the_garbage_collector() -> None:
+    state: Any = models.base.ModelState()
+    _reading._empty(state)
+    assert "fields_cache" not in vars(state)
+    kept = state.fields_cache
+    kept["author"] = Author()
+    _reading._empty(state)
+    assert kept == {}
+
+
+def test_a_schema_inside_itself(by_ninja: list[Any]) -> None:
+    tag = Tag.objects.create(name="a")
+    direct, expected = answers(Family, lambda: tag)
+    assert direct == expected
+    assert direct[1] == {"name": "a", "book_set": []}
+    assert len(by_ninja) == 2
 
 
 @isolate_apps("tests.shelf")
@@ -347,6 +443,7 @@ PLAIN: list[tuple[Any, Any, int]] = [
     (dict[str, Author_], {"a": {"name": "Ann"}}, 2),
     (Annotated[int, Field(lt=9)], 3, 2),
     ({200: int, 400: str}, 3, 2),
+    (dict[str, Annotated[int, PlainSerializer(str)]], {"a": 3}, 2),
 ]
 
 

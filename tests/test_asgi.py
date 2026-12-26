@@ -16,6 +16,10 @@ MAIN = """
     app = Unchained(**OPTIONS)
 
     from django.contrib.auth.models import Group, User
+    from django.contrib.messages.storage.cookie import CookieStorage
+
+    class OwnStorage(CookieStorage):
+        cookie_name = "own"
 
     @app.get("/plain")
     async def plain() -> str:
@@ -91,6 +95,20 @@ MAIN = """
     async def file(request):
         return FileResponse(open(__file__, "rb"))
 
+    class Own(HttpResponse):
+        def close(self):
+            super().close()
+            Own.closed.append(self.closed)
+
+    @app.route("/own/", name="own")
+    async def own(request):
+        Own.closed = []
+        return Own("own")
+
+    @app.route("/closed/", name="closed")
+    async def closed(request):
+        return HttpResponse(str(Own.closed))
+
     @app.route("/stream/", name="stream")
     async def stream(request):
         async def parts():
@@ -154,7 +172,7 @@ SCRIPT = f"""{ASK}
     PATHS = [
         "/api/plain", "/api/sync", "/api/orm", "/api/refused", "/api/refused?number=3", "/api/fails", "/api/nowhere",
         "/api/read", "/api/set", "/api/read", "/api/say", "/api/hear", "/api/hear", "/api/login", "/api/me",
-        "/api/flush", "/api/me", "/page/", "/page", "/nowhere", "/token/", "/file/", "/stream/", "/admin/",
+        "/api/flush", "/api/me", "/page/", "/page", "/nowhere", "/token/", "/file/", "/stream/", "/own/", "/closed/", "/admin/",
         "/admin/login/", "/static/one.css", "/static/none.css",
     ]
 
@@ -186,6 +204,7 @@ SCRIPT = f"""{ASK}
         "{'SESSION_ENGINE': 'django.contrib.sessions.backends.signed_cookies'}",
         "{'SESSION_ENGINE': 'django.contrib.sessions.backends.cached_db'}",
         "{'MESSAGE_STORAGE': 'django.contrib.messages.storage.session.SessionStorage'}",
+        "{'MESSAGE_STORAGE': 'main.OwnStorage'}",
         "{'SECURE_SSL_REDIRECT': True, 'SECURE_REDIRECT_EXEMPT': ['^api']}",
         "{'PREPEND_WWW': True}",
         "{'MIDDLEWARE': lambda default: [*default, 'django.middleware.locale.LocaleMiddleware']}",
@@ -295,6 +314,23 @@ def test_a_sync_view_takes_one_trip(folder: Path) -> None:
     assert probe(folder, script, PYTHONWARNINGS="ignore") == [200, 1]
 
 
+def test_a_request_inside_another_shares_its_thread(folder: Path) -> None:
+    script = f"""{ASK}
+    from asgiref.sync import ThreadSensitiveContext
+
+    async def inside():
+        async with ThreadSensitiveContext():
+            for _ in range(2):
+                await ask(handler, "/api/where", {{}})
+        return len(set(main.where.used)), len(main.where.used)
+
+    main.where.used = []
+    handler = Handler()
+    result = asyncio.run(inside())
+    """
+    assert probe(folder, script, PYTHONWARNINGS="ignore") == [1, 2]
+
+
 def test_who_listens_to_the_signals_is_called(folder: Path) -> None:
     script = f"""{ASK}
     from django.core.signals import request_finished, request_started
@@ -332,16 +368,20 @@ def test_requests_at_once_do_not_mix(folder: Path) -> None:
     script = f"""{ASK}
     from django.contrib.sessions.backends.db import SessionStore
 
-    async def one(number):
+    async def made(number):
         session = SessionStore()
         await session.aset("seen", str(number))
         await session.asave()
+        return session.session_key
+
+    async def one(key):
         paths = ["/api/read", "/api/plain", "/api/read"]
-        cookies = {{"sessionid": session.session_key}}
+        cookies = {{"sessionid": key}}
         return [(await ask(handler, path, cookies))[4] for path in paths]
 
     async def all_():
-        return await asyncio.gather(*(one(number) for number in range(40)))
+        keys = [await made(number) for number in range(40)]  # SQLite has one writer at a time
+        return await asyncio.gather(*map(one, keys))
 
     handler = Handler()
     result = asyncio.run(all_())
