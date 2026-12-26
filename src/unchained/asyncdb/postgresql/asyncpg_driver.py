@@ -12,24 +12,23 @@ is made for it. SQL written by hand is not, as in `interval %s`: psycopg writes 
 import re
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from functools import lru_cache
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Self
 from urllib.parse import urlencode
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 import psycopg
 from django.db.backends.postgresql import base
 from psycopg import errors, sql
 from psycopg._copy_base import TextFormatter, _parse_row_text
 from psycopg._queries import PostgresClientQuery, _split_query
-from psycopg.adapt import AdaptersMap, PyFormat, Transformer
+from psycopg.adapt import AdaptersMap, Loader, PyFormat, Transformer
 from psycopg.pq import DiagnosticField, Format, TransactionStatus
-from psycopg.types.datetime import TimestamptzLoader
 from psycopg.types.numeric import Int2, Int4, Int8
+from psycopg.types.string import BytesDumper
 from sqlalchemy.dialects.postgresql.psycopg import PGDialectAsync_psycopg
 
 from ..bridge import bridged, wait
@@ -39,12 +38,11 @@ asyncpg: Any = import_module("asyncpg")  # without types, and optional
 
 #: What both drivers read alike, and what this one writes from an object of Python.
 _OBJECTS = {
-    16: "bool", 17: "bytea", 20: "int8", 21: "int2", 23: "int4", 26: "oid", 701: "float8", 1082: "date",
+    16: "bool", 17: "bytea", 18: '"char"', 20: "int8", 21: "int2", 23: "int4", 26: "oid", 701: "float8", 1082: "date",
     1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval", 2950: "uuid",
 }  # fmt: skip
-_TEXTS = {19: "name", 25: "text", 1042: "bpchar", 1043: "varchar", 3802: "jsonb"}
-_NATIVE = {**_OBJECTS, **_TEXTS}
-_OBJECT_NAMES = {*_OBJECTS.values()}
+_TEXTS = {19, 25, 1042, 1043, 3802}  # name, text, char, varchar, jsonb
+_NATIVE = {*_OBJECTS, *_TEXTS} - {18}
 _TIMESTAMPTZ = 1184
 
 #: The options that both drivers have, the others need psycopg.
@@ -119,6 +117,10 @@ def _of_int(value: int) -> str | None:
     return "::int8" if -(2**63) <= value < 2**63 else None
 
 
+def _of_datetime(value: datetime) -> str:
+    return "::timestamptz" if value.tzinfo else "::timestamp"
+
+
 #: The types psycopg says to the server for the objects that asyncpg writes. None is left to the server.
 _CASTS: dict[type, str | Callable[[Any], str | None]] = {
     type(None): "",
@@ -132,7 +134,7 @@ _CASTS: dict[type, str | Callable[[Any], str | None]] = {
     UUID: "::uuid",
     bytes: "::bytea",
     date: "::date",
-    datetime: lambda value: "::timestamptz" if value.tzinfo else "::timestamp",
+    datetime: _of_datetime,
     timedelta: "::interval",
 }
 
@@ -257,7 +259,27 @@ def read_as_text(real: Any, oids: Any) -> None:
 
 
 #: Those that asyncpg knows but reads as other objects than psycopg, like inet or point.
-_OTHERS = sorted({*asyncpg.protocol.BUILTIN_TYPE_NAME_MAP.values()} - {*_NATIVE})
+_OTHERS = sorted({*asyncpg.protocol.BUILTIN_TYPE_NAME_MAP.values()} - _NATIVE | {18})
+
+
+class _DateLoader(Loader):
+    """That of psycopg asks the timezone to its connection. PostgreSQL has already moved the date to it."""
+
+    timezone: tzinfo | None = UTC
+
+    def load(self, data: Any) -> datetime:
+        text = bytes(data).decode()
+        try:
+            return datetime.fromisoformat(text).replace(tzinfo=self.timezone)
+        except ValueError as error:
+            raise psycopg.DataError(f"can't parse timestamptz {text!r}: {error}") from None
+
+
+class _Bytes(BytesDumper):
+    """What psycopg writes without a connection is for a literal, not for a parameter."""
+
+    def dump(self, obj: Any) -> bytes:
+        return b"\\x" + bytes(obj.obj if isinstance(obj, psycopg.Binary) else obj).hex().encode()
 
 
 class Info:
@@ -291,32 +313,32 @@ class Connection:
     #: for psycopg, which adapts values without a connection too
     connection = None
 
-    def __init__(self, real: Any, adapters: AdaptersMap, timezone: Any, session: str) -> None:
+    def __init__(self, real: Any, adapters: AdaptersMap) -> None:
         self.real = real
         self.adapters = AdaptersMap(adapters)
         self.info = Info(real)
         self.autocommit = True
         self.isolation_level: psycopg.IsolationLevel | None = None
-        self.localize = self._localize(timezone, session)
+        self.timezone: Any = UTC
+        self.adapters.register_loader("timestamptz", _DateLoader)
         self._typed: dict[tuple[str, tuple[str, ...]], str] = {}
         self._described: dict[Any, tuple[list[Column] | None, list[Any]]] = {}
         read_as_text(real, _OTHERS)
+        for kind in (bytes, bytearray, memoryview, psycopg.Binary):
+            self.adapters.register_dumper(kind, _Bytes)
 
-    def _localize(self, timezone: Any, session: str) -> Callable[[datetime], datetime] | None:
-        """Django has it in its own timezone, or without any."""
+    def use(self, timezone: Any) -> None:
+        """Django has dates in its own timezone, or without any. asyncpg only has them in UTC."""
+        if timezone is self.timezone:
+            return
+        self.timezone = timezone
+        self.adapters.register_loader("timestamptz", type("Loader", (_DateLoader,), {"timezone": timezone}))
         if timezone is UTC:
-            return None
-        zone = ZoneInfo(session)
-
-        def localize(value: datetime) -> datetime:
-            return value.astimezone(zone).replace(tzinfo=timezone)
-
-        class Loader(TimestamptzLoader):  # within an array, a range...
-            def load(self, data: Any) -> datetime:
-                return localize(super().load(data))
-
-        self.adapters.register_loader("timestamptz", Loader)
-        return localize
+            self.real._protocol.get_settings().remove_python_codec(_TIMESTAMPTZ, "", "")
+        else:
+            read_as_text(self.real, [_TIMESTAMPTZ])
+        self.real._drop_local_statement_cache()
+        self._described.clear()
 
     @property
     def closed(self) -> bool:
@@ -350,6 +372,8 @@ class Connection:
     def _cast(self, value: Any, tx: Any) -> tuple[Any, str]:
         """A parameter, and the type to tell."""
         found = _CASTS.get(type(value))
+        if found is _of_datetime and value.tzinfo and self.timezone is not UTC:
+            found = None  # both ways are in text, see `use`
         cast = found if found is None or isinstance(found, str) else found(value)
         if cast is not None:
             if type(value) is str and "\x00" in value:
@@ -366,6 +390,7 @@ class Connection:
     async def _bind(self, query: str, params: Any) -> tuple[str, list[Any]]:
         """The query with numbered parameters."""
         tx = Transformer(self)
+        params = [value.obj if type(value) is psycopg.Binary else value for value in params]
         bound = [self._cast(value, tx) for value in params]
         key = query, tuple(cast for _, cast in bound)
         found = self._typed.get(key)
@@ -374,10 +399,9 @@ class Connection:
             if "" in key[1]:
                 # a text can be for another type, say a date: PostgreSQL reads it, as it does for a literal
                 statement = await self.real._get_statement(found, None)
-                types = [one.name for one in statement._get_parameters()]
                 casts = [
-                    f"::text::{name}" if not cast and name in _OBJECT_NAMES else cast
-                    for cast, name in zip(key[1], types, strict=True)
+                    f"::text::{_OBJECTS[kind.oid]}" if not cast and kind.oid in _OBJECTS else cast
+                    for cast, kind in zip(key[1], statement._get_parameters(), strict=True)
                 ]
                 found = _numbered(query, tuple(casts))
             if len(self._typed) > 1000:
@@ -460,15 +484,14 @@ class Connection:
         loads: list[Any] = []
         tx = Transformer(self)
         for index, column in enumerate(columns):
-            if column.type_code not in _NATIVE:
+            is_local = column.type_code == _TIMESTAMPTZ and self.timezone is not UTC
+            if column.type_code not in _NATIVE or is_local:
                 loads.append((index, _from_text(tx.get_loader(column.type_code, Format.TEXT).load)))
-            elif column.type_code == _TIMESTAMPTZ and self.localize:
-                loads.append((index, self.localize))
         return columns or None, loads
 
 
-def _from_text(load: Callable[[Any], Any]) -> Callable[[Any], Any]:
-    return lambda text: load(text.encode() if type(text) is str else text)  # bytes for a "char"
+def _from_text(load: Callable[[Any], Any]) -> Callable[[str], Any]:
+    return lambda text: load(text.encode())  # bytes for a "char"
 
 
 class Cursor:
@@ -704,7 +727,7 @@ class Dialect(PGDialectAsync_psycopg):
         dbapi_connection.terminate()
 
 
-def connect(params: dict[str, Any], timezone: Any, session: str) -> Connection:
+def connect(params: dict[str, Any], session: str) -> Connection:
     query = {name: params[name] for name in _SSL if name in params}
     settings = {name: str(params[name]) for name in _SETTINGS if name in params}
     given = {
@@ -725,4 +748,4 @@ def connect(params: dict[str, Any], timezone: Any, session: str) -> Connection:
                 connection_class=_Real,
             )
         )
-    return Connection(real, params["context"].adapters, timezone, session)
+    return Connection(real, params["context"].adapters)

@@ -18,19 +18,23 @@ DRIVERS = ("asyncpg", "psycopg")
 _OF_DJANGO = {"client_encoding", "context", "cursor_factory", "prepare_threshold"}
 
 
-@cache
-def _compiler(kind: Any) -> Any:
+class _Compiled:
     """What Django compiles is made for parameters whose types are told, unlike some SQL written by hand."""
 
-    class Compiler(kind):  # type: ignore[misc]
-        def execute_sql(self, *args: Any, **kwargs: Any) -> Any:
-            self.connection.is_compiled = True
-            try:
-                return super().execute_sql(*args, **kwargs)
-            finally:
-                self.connection.is_compiled = False
+    connection: Any
 
-    return Compiler
+    def execute_sql(self, *args: Any, **options: Any) -> Any:
+        self.connection.is_compiled = True
+        above: Any = super()
+        try:
+            return above.execute_sql(*args, **options)
+        finally:
+            self.connection.is_compiled = False
+
+
+@cache
+def _compiler(kind: type) -> type:
+    return type(kind.__name__, (_Compiled, kind), {})
 
 
 class DatabaseFeatures(psycopg.DatabaseWrapper.features_class):  # type: ignore[misc]
@@ -51,9 +55,36 @@ class DatabaseOperations(psycopg.DatabaseWrapper.ops_class):  # type: ignore[mis
         return self.connection.connection.literal(sql, params)
 
 
+class DatabaseIntrospection(psycopg.DatabaseWrapper.introspection_class):  # type: ignore[misc]
+    def get_table_description(self, cursor: Any, table_name: str) -> Any:
+        found = super().get_table_description(cursor, table_name)
+        if not self.connection.uses_asyncpg:
+            return found
+        # asyncpg keeps the sizes of the columns for itself
+        query = "SELECT attname, atttypmod, attlen FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0"
+        cursor.execute(query, [self.connection.ops.quote_name(table_name)])
+        sizes = {name: sizes for name, *sizes in cursor.fetchall()}
+        types = cursor.adapters.types
+        return [self._sized(line, types.get(line.type_code), *sizes[line.name]) for line in found]
+
+    @staticmethod
+    def _sized(line: Any, kind: Any, modifier: int, length: int) -> Any:
+        size = length if length >= 0 else None
+        if kind is None:
+            return line._replace(display_size=size, internal_size=size)
+        shown = kind.get_display_size(modifier)
+        return line._replace(
+            display_size=size if shown is None else shown,
+            internal_size=size,
+            precision=kind.get_precision(modifier),
+            scale=kind.get_scale(modifier),
+        )
+
+
 class DatabaseWrapper(Bridged, base.DatabaseWrapper):
     has_driver = is_psycopg3 and find_spec("sqlalchemy") is not None
     features_class = DatabaseFeatures
+    introspection_class = DatabaseIntrospection
     ops_class = DatabaseOperations
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -111,7 +142,7 @@ class DatabaseWrapper(Bridged, base.DatabaseWrapper):
 
             if unknown := {*params} - _OF_DJANGO - asyncpg.OPTIONS:
                 raise ImproperlyConfigured(f"asyncpg does not have these OPTIONS: {', '.join(sorted(unknown))}.")
-            found: Any = asyncpg.connect(params, self.timezone, self.timezone_name)
+            found: Any = asyncpg.connect(params, self.timezone_name)
             found.isolation_level = level
             return found
         from .driver import CURSORS, connect
@@ -134,6 +165,7 @@ class DatabaseWrapper(Bridged, base.DatabaseWrapper):
         if self.uses_asyncpg:
             from . import asyncpg_driver as asyncpg
 
+            self.connection.use(self.timezone)
             if name:
                 return asyncpg.Stream(self, name)
             is_told = self.settings_dict["OPTIONS"].get("server_side_binding") is True

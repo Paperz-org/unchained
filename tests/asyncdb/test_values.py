@@ -50,7 +50,7 @@ VALUES: list[Any] = [
     datetime.time(9, 30, tzinfo=UTC), datetime.timedelta(days=-3, seconds=5, microseconds=7),
     datetime.timedelta(days=4000), uuid.UUID(int=5), ip_address("10.0.0.1"), ip_interface("10.0.0.1/8"),
     ip_address("::1"), Jsonb({"a": [1, None, "é"]}), Jsonb(None), [1, 2, None], [70000, 1], ["a", 'b"c', None], [[1, 2], [3, 4]],
-    [DAY], [WHEN], [1.5], [Decimal("1.5")], [uuid.UUID(int=5)], [], [None], [True], [Colour.RED], NumericRange(1, 5),
+    [DAY], [WHEN], [1.5], [Decimal("1.5")], [uuid.UUID(int=5)], [], [None], [True], [Colour.RED], [b"\x00'\\"], psycopg.Binary(b"\x00'\\"), NumericRange(1, 5),
     NumericRange(None, 5, "(]"), NumericRange(empty=True), DateRange(DAY, None), DateTimeTZRange(WHEN, None),
     [NumericRange(1, 2)], Multirange([NumericRange(1, 2)]), (1, "a"),
 ]  # fmt: skip
@@ -385,6 +385,17 @@ async def test_copy_rows() -> None:
             rows = [*copy.rows()]
         with cursor.copy("copy a to stdout") as copy:
             return rows, [bytes(line) for line in copy]
+
+    await same(ask)
+
+
+async def test_the_sizes_of_columns() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.execute("drop table if exists sized")
+        cursor.execute(
+            "create temp table sized (a varchar(7), b numeric(6,1), c int not null, d text, e char(3), f inet)"
+        )
+        return connection.introspection.get_table_description(cursor, "sized")
 
     await same(ask)
 
