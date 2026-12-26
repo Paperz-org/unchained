@@ -386,7 +386,8 @@ def _opened_nothing(response: Any) -> bool:
     return (
         len(response._resource_closers) <= 1  # the request; more are files
         and _only_cleans(signals.request_finished, response._handler_class)
-        and not connections.all(initialized_only=True)
+        # one never opened may be there since the app was loaded, by a server whose loop was already running
+        and all(connection.connection is None for connection in connections.all(initialized_only=True))
     )
 
 

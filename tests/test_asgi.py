@@ -314,6 +314,32 @@ def test_a_sync_view_takes_one_trip(folder: Path) -> None:
     assert probe(folder, script, PYTHONWARNINGS="ignore") == [200, 1]
 
 
+def test_only_an_open_connection_takes_a_thread_to_close(folder: Path) -> None:
+    """An app loaded in a running loop, as with `uvicorn --workers`, leaves there a connection never opened."""
+    script = f"""{ASK}
+    from unittest.mock import Mock
+    from asgiref.sync import SyncToAsync
+    from django.db import connections
+    trips, call = [], SyncToAsync.__call__
+
+    async def counted(self, *args, **kwargs):
+        trips.append(1)
+        return await call(self, *args, **kwargs)
+
+    async def with_(opened):
+        connections["default"].inc_thread_sharing()
+        connections["default"].connection = opened
+        trips.clear()
+        return [(await ask(handler, "/api/plain", {{}}))[2], len(trips)]
+
+    SyncToAsync.__call__ = counted
+    handler = Handler()
+    asyncio.run(ask(handler, "/api/plain", {{}}))
+    result = [asyncio.run(with_(opened)) for opened in (None, Mock())]
+    """
+    assert probe(folder, script, PYTHONWARNINGS="ignore") == [[200, 0], [200, 1]]
+
+
 def test_a_request_inside_another_shares_its_thread(folder: Path) -> None:
     script = f"""{ASK}
     from asgiref.sync import ThreadSensitiveContext
