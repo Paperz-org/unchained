@@ -4,7 +4,7 @@ from typing import Any
 
 from django.db.backends.base.base import BaseDatabaseWrapper
 
-from .bridge import bridged
+from .bridge import bridged, is_bridged
 from .pools import Pool, pool_of
 from .scopes import open_scope
 
@@ -84,7 +84,12 @@ class Bridged(BaseDatabaseWrapper):
     def _set_autocommit(self, autocommit: bool) -> None:
         django: Any = super()
         change = django._set_autocommit
-        (bridged(change) if self.is_async else change)(autocommit)
+        if not self.is_async or is_bridged():
+            # one from the pool is often as it should be; some drivers have a method there
+            if not self.is_async or getattr(self.connection, "autocommit", None) is not autocommit:
+                change(autocommit)
+        else:
+            bridged(change)(autocommit)
 
     def _close(self) -> None:
         if self.is_async:

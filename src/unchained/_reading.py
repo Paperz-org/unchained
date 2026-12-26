@@ -80,6 +80,12 @@ def _new_from_db(cls: Any, db: Any, field_names: Any, values: Any, **options: An
     return new
 
 
+def _empty(state: Any) -> None:
+    """Django makes the cache of a state that has none, to empty it."""
+    if fields_cache := vars(state).get("fields_cache"):
+        fields_cache.clear()
+
+
 def read_directly() -> None:
     """
     For all the schemas, the models and the settings.
@@ -92,6 +98,9 @@ def read_directly() -> None:
     model: Any = Model
     from_db: Any = _new_from_db
     model.from_db = classmethod(from_db)
+    state: Any = ModelState
+    if "__del__" in vars(ModelState):  # since 6.1
+        state.__del__ = _empty
     # Django checks whether each setting is a method of its lazy object: none is
     lazy: Any = LazySettings
     lazy.__getattribute__ = object.__getattribute__

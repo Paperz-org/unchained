@@ -6,7 +6,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar
-from functools import partial
+from functools import cache, partial
 from types import SimpleNamespace
 from typing import Any, ParamSpec, TypeVar, cast
 from weakref import WeakValueDictionary
@@ -102,9 +102,14 @@ class Stores:
     def __delattr__(self, name: str) -> None:
         delattr(self._store(), name)
 
-    def in_transaction(self, thread: int | None) -> bool:
-        used = self.threads.get(thread)
-        return used is not None and any(connection.in_atomic_block for connection in used.values())
+    def in_transaction(self) -> bool:
+        """Whether the thread that `sync_to_async` would use is in one."""
+        busy = [
+            thread
+            for thread, used in [*self.threads.items()]
+            if used and any(connection.in_atomic_block for connection in used.values())
+        ]
+        return bool(busy) and _sync_thread() in busy
 
 
 def _sync_thread() -> int | None:
@@ -117,13 +122,16 @@ def _sync_thread() -> int | None:
     return next((thread.ident for thread in getattr(executor, "_threads", ())), None)
 
 
+@cache
+def _has_driver(engine: str) -> bool:
+    return engine == "django.db.backends.dummy" or getattr(load_backend(engine).DatabaseWrapper, "has_driver", False)
+
+
 def _has_drivers() -> bool:
+    # a cursor of one's own is made for sync connections
     return all(
-        # a cursor of one's own is made for sync connections
-        getattr(load_backend(options["ENGINE"]).DatabaseWrapper, "has_driver", False)
-        and "cursor_factory" not in options["OPTIONS"]
+        _has_driver(options["ENGINE"]) and "cursor_factory" not in options["OPTIONS"]
         for options in connections.settings.values()
-        if options["ENGINE"] != "django.db.backends.dummy"
     )
 
 
@@ -144,7 +152,7 @@ def on_threads() -> bool:
 
 def in_sync_transaction() -> bool:
     stores: Any = _django._connections
-    return cast(bool, stores.in_transaction(_sync_thread()))
+    return cast(bool, stores.in_transaction())
 
 
 async def run_sync(function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:

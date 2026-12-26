@@ -1,5 +1,6 @@
 """What lives as long as the server: the ASGI lifespan protocol, which Django leaves out."""
 
+import gc
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, MutableMapping
 from traceback import format_exc
 from typing import Any
@@ -34,9 +35,15 @@ class Lifespan:
         await receive()
         try:
             async with as_async_context(self.function, {}):
-                await send({"type": "lifespan.startup.complete"})
-                phase = "shutdown"
-                await receive()
+                # what lives as long as the server is not garbage: no need to look at it again and again
+                gc.collect()
+                gc.freeze()
+                try:
+                    await send({"type": "lifespan.startup.complete"})
+                    phase = "shutdown"
+                    await receive()
+                finally:
+                    gc.unfreeze()
         except Exception:  # noqa: BLE001 - the server reports it
             await send({"type": f"lifespan.{phase}.failed", "message": format_exc()})
         else:
