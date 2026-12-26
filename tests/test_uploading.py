@@ -208,3 +208,63 @@ def test_what_is_on_the_disk_is_left_to_django(monkeypatch: pytest.MonkeyPatch) 
     assert used == []
     assert parsed(body, source=spooled(10)) == parsed(body)
     assert used == [1]
+
+
+def outcome(read: Callable[[Any], Any], header: Any) -> Any:
+    try:
+        return read(header)
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        return type(error), str(error)
+
+
+PIECES = [
+    *(
+        "form-data",
+        "Multipart/Form-Data",
+        "text/plain",
+        "Content-Disposition: form-data",
+        "Content-Type:a/b",
+        "a: b: c",
+    ),
+    *(";", "; ", ";  ", " ", "=", "name", "Name", "filename", "filename*", "name*0", "boundary", "charset"),
+    *('"', '"a b"', '"a;b"', '"a=b"', '"<x>"', "<x>", "'", '""', "\\", "%20", "utf-8''x", "\u00e9", "\t", "\n"),
+    *("a", "B", "x-y", "_", "/", '"%41"', '"C:\\d\\a.txt"', '"  a "', "0", "==", '"a, b"', "(c)", ","),
+]
+NAMES = ["name", "Name", "filename", "boundary", "charset", "filename*", "name*0"]
+
+
+def headers(chosen: random.Random) -> str:
+    if chosen.random() < 0.3:
+        return "".join(chosen.choices(PIECES, k=chosen.randint(0, 9)))
+    parameters = [
+        chosen.choice([";", "; "]) + chosen.choice(NAMES) + "=" + "".join(chosen.choices(PIECES[18:], k=1))
+        for _ in range(chosen.randint(1, 3))
+    ]
+    return chosen.choice(PIECES[:6]) + "".join(parameters)
+
+
+def test_headers_as_django_reads_them() -> None:
+    chosen, read_here = random.Random(1), 0
+    for _ in range(20_000):
+        header = headers(chosen)
+        read_here += _uploading._is_usual(header) is not None
+        assert outcome(_uploading._header, header) == outcome(_uploading._parameters, header), header
+    assert read_here > 1000
+
+
+@pytest.mark.parametrize("header", ["", None, "a/b", 'form-data; name="' + "a" * 20_000 + '"', "a;" + " b=c;" * 5000])
+def test_headers_left_to_django(header: Any) -> None:
+    assert outcome(_uploading._header, header) == outcome(_uploading._parameters, header)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+        "Content-Type: text/plain; charset=UTF-8",
+        'Content-Disposition: form-data; name="file"; filename="my tea (1).txt"',
+    ],
+)
+def test_the_headers_of_browsers_are_read_here(header: str) -> None:
+    assert _uploading._is_usual(header)
+    assert _uploading._header(header) == _uploading._parameters(header)

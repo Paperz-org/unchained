@@ -2,19 +2,40 @@
 Forms with files, cut in one go when the whole body is in memory.
 
 Django reads any body as a stream: it takes and gives back small pieces to find where each part ends.
-Only this cutting is replaced: the headers, limits, errors and upload handlers stay Django's.
+Only this cutting is replaced: the limits, errors and upload handlers stay Django's.
+
+It also reads the parameters of a header as those of an email, which may have comments, encodings or be
+in several pieces. Those that have none of it are read here.
 """
 
+import re
 from collections.abc import Iterator
 from io import BytesIO
 from tempfile import SpooledTemporaryFile
 from typing import Any
 
 from django.http import HttpRequest, multipartparser
+from django.http import request as requests
 from django.http.multipartparser import ChunkIter, Parser
 
 _cut: Any = Parser.__iter__
 _django: Any = multipartparser
+_parameters: Any = _django.parse_header_parameters
+
+_WORD = r"[A-Za-z0-9!#$&^_.+/-]+"
+_PARAMETER = rf'; ?([A-Za-z-]+)=(?:"([^"\\\x00-\x1f\x7f-\U0010ffff]*)"|({_WORD}))'
+_is_usual = re.compile(f"((?:[A-Za-z-]+: )?{_WORD})((?:{_PARAMETER})+)").fullmatch
+_read = re.compile(_PARAMETER).findall
+#: Django refuses the longest ones
+_LONGEST = 1000
+
+
+def _header(line: Any, *args: Any, **options: Any) -> Any:
+    """`form-data; name="file"; filename="tea.txt"`, with the name of the header before it or not."""
+    usual = _is_usual(line) if line and len(line) < _LONGEST and not args and not options else None
+    if usual is None:
+        return _parameters(line, *args, **options)
+    return usual[1].lower(), {name.lower(): quoted or word for name, quoted, word in _read(usual[2])}
 
 
 class _Part:
@@ -69,3 +90,5 @@ def _iter(self: Any) -> Iterator[Any]:
 def cut_directly() -> None:
     parser: Any = Parser
     parser.__iter__ = _iter
+    reading: Any = requests
+    _django.parse_header_parameters = reading.parse_header_parameters = _header
