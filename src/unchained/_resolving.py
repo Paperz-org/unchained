@@ -65,7 +65,7 @@ class _Way(NamedTuple):
         return found
 
 
-def _ways(resolver: Any, before: tuple[Any, ...] = (), route: str = "") -> Iterator[_Way]:
+def _ways(resolver: Any, before: tuple[Any, ...] = (), route: str = "", inside: tuple[Any, ...] = ()) -> Iterator[_Way]:
     including: Any = _resolver
     for pattern in resolver.url_patterns:
         found, patterns = pattern.pattern, (*before, pattern)
@@ -73,7 +73,11 @@ def _ways(resolver: Any, before: tuple[Any, ...] = (), route: str = "") -> Itera
         if type(found) is not resolvers.RoutePattern or type(text) is not str:
             yield _Way(patterns, tuple(route.partition("<")[0].split("/")[:-1]), False, "", {})
         elif type(pattern) is including:
-            yield from _ways(pattern, patterns, route + text)
+            if any(pattern.url_patterns is one.url_patterns for one in (resolver, *inside)):
+                # routes that include themselves have no end
+                yield _Way(patterns, tuple(route.partition("<")[0].split("/")[:-1]), False, "", {})
+            else:
+                yield from _ways(pattern, patterns, route + text, (resolver, *inside))
         else:
             fixed, is_open, _ = (route + text).partition("<")
             segments = fixed.split("/")

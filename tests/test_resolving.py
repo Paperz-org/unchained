@@ -256,3 +256,15 @@ def test_a_simple_route_is_found_without_django(monkeypatch: pytest.MonkeyPatch)
     first = [asked.resolve(address).func.__name__ for address in ("/books/1", "/v1/x/", "/")]
     monkeypatch.setattr(_resolving, "_django", None)
     assert [asked.resolve(address).func.__name__ for address in ("/books/2", "/v1/y/", "/")] == first
+
+
+def test_routes_that_include_themselves() -> None:
+    one: Any = SimpleNamespace(urlpatterns=[])
+    two: Any = SimpleNamespace(urlpatterns=[])
+    one.urlpatterns += [path("here/", view("one")), path("again/<int:n>/", include(one)), path("two/", include(two))]
+    two.urlpatterns += [path("there/", view("two")), path("back/", include(one))]
+    for address in (
+        *("here/", "again/1/here/", "again/1/again/2/here/", "two/there/", "two/back/two/there/"),
+        *("again/3/two/back/again/4/here/", "again/1/nowhere/", "two/back/"),
+    ):
+        same(one.urlpatterns, address)
