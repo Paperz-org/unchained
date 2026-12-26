@@ -57,6 +57,17 @@ def test_in_a_regular_project_nanodjango_is_not_even_imported(tmp_path: Path) ->
     ) == [False, "x", 3]
 
 
+def test_a_server_loads_no_code_formatter(tmp_path: Path) -> None:
+    """nanodjango needs one to write the project of its `convert`."""
+    write(tmp_path, "from unchained import Unchained\n\napp = Unchained()")
+    script = """
+    import sys, main
+    main.app._pre_xsgi()
+    result = [name for name in ("black", "isort", "nanodjango.convert") if name in sys.modules]
+    """
+    assert probe(tmp_path, script) == []
+
+
 def test_unknown_names_are_errors() -> None:
     import unchained
 

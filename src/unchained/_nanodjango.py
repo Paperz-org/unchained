@@ -17,6 +17,9 @@ from django.core.exceptions import ImproperlyConfigured
 from nanodjango import app as internals
 from nanodjango import app_meta
 
+# this plugin only serves nanodjango's `convert`, and loads `black` in each server
+sys.modules.setdefault("nanodjango.contrib.django_ninja", ModuleType("nanodjango.contrib.django_ninja"))
+
 _lock = RLock()
 _missing = object()
 
