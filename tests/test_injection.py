@@ -15,7 +15,20 @@ from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 
 from tests.shelf.models import Author
-from unchained import API, BaseState, Depends, Field, Header, Query, QueryParams, Request, Router, Schema, paginate
+from unchained import (
+    API,
+    BaseState,
+    Depends,
+    Field,
+    Header,
+    Query,
+    QueryParams,
+    Request,
+    Router,
+    Schema,
+    Status,
+    paginate,
+)
 from unchained.dependencies import BaseCustom
 from unchained.injection import automatic, injectable
 from unchained.testing import TestAsyncClient, TestClient, override
@@ -472,14 +485,15 @@ def test_paginate(decorator: Any) -> None:
     assert get(decorator(view), "/?limit=2&q=x").json() == {"items": ["user:anonymous", "x"], "count": 3}
 
 
+class Named(Schema):
+    name: str
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("decorator", [paginate, paginate()])
 def test_paginate_an_async_view(decorator: Any) -> None:
     Author.objects.bulk_create([Author(name=str(n)) for n in range(5)])
     found: Any = Author.objects.order_by("pk")
-
-    class Named(Schema):
-        name: str
 
     async def view(user: Annotated[str, Depends(user)]) -> list[Named]:
         return cast("list[Named]", found)
@@ -487,6 +501,35 @@ def test_paginate_an_async_view(decorator: Any) -> None:
     answer = get(decorator(view), "/?limit=2&offset=1").json()
     assert answer == {"items": [{"name": "1"}, {"name": "2"}], "count": 5}
     assert found._result_cache is None  # only a page was read
+
+
+class Found(Schema):
+    items: list[Named]
+    total: int
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("answer", "response", "expected"),
+    [
+        (lambda found: found, list[Named], [{"name": "Ann"}]),
+        (lambda found: Status(200, found), list[Named], [{"name": "Ann"}]),
+        (lambda found: {"items": found, "total": 1}, Found, {"items": [{"name": "Ann"}], "total": 1}),
+        (lambda found: Status(200, {"items": found, "total": 1}), Found, {"items": [{"name": "Ann"}], "total": 1}),
+    ],
+)
+def test_a_view_returns_a_queryset(is_async: bool, answer: Any, response: Any, expected: Any) -> None:
+    Author.objects.create(name="Ann")
+
+    def view() -> Any:
+        return answer(Author.objects.all())
+
+    async def aview() -> Any:
+        return answer(Author.objects.all())
+
+    found = get(aview if is_async else view, response=response)
+    assert (found.status_code, found.json()) == (200, expected)
 
 
 # markers of one's own

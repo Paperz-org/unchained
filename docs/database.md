@@ -27,7 +27,8 @@ If one of the databases has no async driver, all of them use threads.
 
 ## Async views
 
-Use the async methods of Django (`aget`, `acreate`, `async for`...), or return a queryset as it is:
+Use the async methods of Django (`aget`, `acreate`, `async for`...), or return a queryset as it is, alone, in a dict, in a
+`Status`, or from a view with `@paginate`:
 
 ```python title="main.py"
 from django.db import models

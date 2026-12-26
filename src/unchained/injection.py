@@ -17,6 +17,7 @@ from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 from asgiref.sync import sync_to_async
 from django.db.models import QuerySet
 from django.http import HttpRequest
+from ninja import Status
 from ninja.errors import ConfigError
 
 from .asyncdb import run_sync
@@ -192,6 +193,15 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
+async def _aread(result: Any) -> None:
+    """Read the lists that a view returns: ninja would do it where Django forbids it."""
+    if isinstance(result, Status):
+        result = result.value
+    for found in result.values() if type(result) is dict else (result,):
+        if isinstance(found, QuerySet):
+            await run_sync(bool, found)
+
+
 def injectable(view: Call, is_paginated: bool = False) -> Call:
     """The view as ninja calls it: `view(request, **everything parsed from the request)`."""
     if hasattr(view, "_injected"):
@@ -232,8 +242,8 @@ def injectable(view: Call, is_paginated: bool = False) -> Call:
             async with AsyncExitStack() if injected else nullcontext() as stack:
                 arguments = await asked.aarguments(view, stack) if stack else asked.given(_needs(view))
                 result = await _acall(view, arguments)
-                if isinstance(result, QuerySet) and not is_paginated:  # only a page of it would be
-                    await run_sync(bool, result)  # reads it: ninja would do it where Django forbids it
+                if not is_paginated:  # only a page would be read
+                    await _aread(result)
                 return result
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
