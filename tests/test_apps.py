@@ -99,10 +99,10 @@ def test_each_is_served_with_its_urls(tmp_path: Path, command: tuple[str, ...]) 
         return [client.get("/").text, *(client.get(f"/api/{name}").text for name in ("shared", "only"))]
 
     with serving(*(part.format("first") for part in command), cwd=tmp_path) as client:
-        assert answers(client) == ["home of the first", '["a", 1, "A"]', '"first"']
+        assert answers(client) == ["home of the first", '["a",1,"A"]', '"first"']
     started = "b" if command[0] == "gunicorn" else "started"  # WSGI has no lifespan
     with serving(*(part.format("second") for part in command), cwd=tmp_path) as client:
-        assert answers(client) == ["home of the second", f'["{started}", 2, "B"]', f'"second {started}"']
+        assert answers(client) == ["home of the second", f'["{started}",2,"B"]', f'"second {started}"']
 
 
 def test_both_served_by_one_process(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 """The same views, served by unchained and by a bare Django project with django-ninja: the same answers."""
 
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -206,10 +207,16 @@ def answer(client: httpx.Client, method: str, path: str, body: bytes, headers: d
     response = client.send(found)
     client.cookies.clear()
     kept = sorted((name, value) for name, value in response.headers.raw if name.lower() not in (b"date", b"server"))
+    content: Any = response.content
+    if content and response.headers.get("content-type", "").startswith("application/json"):
+        # the same values: pydantic writes them without spaces, and é as it is
+        assert response.headers["content-length"] == str(len(content))
+        kept = [(name, value) for name, value in kept if name != b"content-length"]
+        content = json.loads(content)
     return (
         response.status_code,
         [(name, re.sub(rb"expires=[^;]+", b"", value)) for name, value in kept],
-        response.content,
+        content,
     )
 
 
