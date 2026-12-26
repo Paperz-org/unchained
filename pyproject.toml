@@ -139,7 +139,8 @@ addopts = "-n 3"
 source = ["unchained"]
 branch = true
 patch = ["subprocess"]
-# no `concurrency = ["greenlet"]`: it counts no more, and sometimes freezes a program with many threads
+# no `concurrency = ["greenlet"]`: it sometimes freezes a program with many threads. Before Python 3.14, some lines
+# that follow a wait on the database are then not counted, though they run
 sigterm = true
 
 [tool.coverage.report]
