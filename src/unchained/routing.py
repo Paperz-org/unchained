@@ -21,6 +21,7 @@ from ninja.throttling import BaseThrottle
 from . import _rows as rows
 from . import _structs as structs
 from ._counting import count_once
+from ._writing import ordinary
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
 
@@ -145,9 +146,13 @@ class Router(Routes, ninja.Router):
 
 
 class Encoder(NinjaJSONEncoder):
-    """ninja's, and dataclasses."""
+    """ninja's, and what pydantic writes too: dataclasses, sets and bytes."""
 
     def default(self, o: Any) -> Any:
+        if isinstance(o, set | frozenset):
+            return [*o]
+        if isinstance(o, bytes | bytearray):
+            return o.decode()
         if is_dataclass(o) and not isinstance(o, type):
             return {field.name: getattr(o, field.name) for field in fields(o)}
         return super().default(o)
@@ -162,7 +167,7 @@ class Renderer(JSONRenderer):
     def render(self, request: HttpRequest, data: Any, *, response_status: int) -> Any:
         if self.json_dumps_params or self.encoder_class is not Encoder:
             return super().render(request, data, response_status=response_status)
-        return _encoder.encode(data)  # `json.dumps` makes one each time
+        return ordinary(data) or _encoder.encode(data)  # `json.dumps` makes one each time
 
     #: what a class that changes `render` no longer has as such
     usual_render = render

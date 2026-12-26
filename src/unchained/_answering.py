@@ -30,6 +30,7 @@ from ._prefetching import list_of
 from ._reading import columns, is_column
 from ._rows import Rows
 from ._structs import write
+from ._writing import ordinary
 
 _ninja: Any = Operation._result_to_response
 _NATIVE = {"int", "float", "bool", "str"}
@@ -43,6 +44,8 @@ class Direct(NamedTuple):
     #: whether `json` and pydantic write its values alike: they don't for dates
     native: bool
     floats: bool
+    #: whether it may hold values of any type
+    is_loose: bool = False
 
 
 def _types(schema: Any) -> set[str]:
@@ -250,7 +253,12 @@ def _plain(response_model: Any) -> Direct | None:
     types = _types(schema)
     make: Any = SchemaValidator
     return Direct(
-        make(schema, config).validate_python, SchemaSerializer(schema, config), None, types <= _NATIVE, "float" in types
+        make(schema, config).validate_python,
+        SchemaSerializer(schema, config),
+        None,
+        types <= _NATIVE,
+        "float" in types,
+        not types.isdisjoint({"any", "dict"}),
     )
 
 
@@ -328,7 +336,10 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         # a null may be an infinite number, that `json` writes
         if content is None or (direct.floats and b"null" in content):
             to_json = False
-            content = serializer.to_python(valid, **options)
+            if direct.is_loose and _writes_json(self.api, temporal_response) and (content := ordinary(valid)):
+                to_json = True
+            else:
+                content = serializer.to_python(valid, **options)
     except (ValidationError, PydanticSerializationError):
         # ninja's error is the one that is known
         return _ninja(self, request, result, temporal_response)

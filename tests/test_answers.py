@@ -5,6 +5,7 @@ import json
 import pickle
 from collections.abc import Callable, Iterator
 from decimal import Decimal
+from enum import IntEnum
 from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -429,8 +430,22 @@ def test_relations_ask_the_database_as_often(books: list[Book], django_assert_nu
         assert client.get("/lazy").json() == found
 
 
+class Number(IntEnum):
+    ONE = 1
+
+
+class Words(str):
+    __slots__ = ()
+
+
 PLAIN: list[tuple[Any, Any, int]] = [
     (dict, {"a": WHEN, 1: None, "b": [Decimal("1.50"), {"c": float("inf")}]}, 1),
+    (dict, {"a": [1, None, {"b": (True, 1.5)}], 2: float("nan"), None: "é"}, 1),
+    (dict[str, Any], {"a": [1, None, {"b": (True, 1.5)}], "c": {None: float("inf")}}, 1),
+    (dict[str, Any], {"a": {"b": Number.ONE, "c": Words("d")}}, 1),
+    (list, [{"a": 1}, (2, [3]), WHEN], 1),
+    (list[dict[str, Any]], [{"a": {"b": None}}, {}], 1),
+    (Any, {"a": [Decimal("1.50"), 2]}, 1),
     (dict[str, int], {"é": 1, "b": 2}, 1),
     (dict[int, float], {1: 2, 3: float("nan")}, 1),
     (dict[str, Any], {"schema": Author_(name="Ann")}, 1),
@@ -681,7 +696,7 @@ def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
     request = HttpRequest()
     assert [OwnRenderer().render(request, {}, response_status=200) for _ in range(2)] == ["1", "1"]
     assert Indented().render(request, {"a": 1}, response_status=200) == '{\n "a": 1\n}'
-    assert Renderer().render(request, {"a": "é"}, response_status=200) == json.dumps({"a": "é"})
+    assert json.loads(Renderer().render(request, {"a": "é"}, response_status=200)) == {"a": "é"}
 
 
 @pytest.fixture
