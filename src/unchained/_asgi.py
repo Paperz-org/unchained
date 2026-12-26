@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, partial
 from inspect import iscoroutine
+from io import BytesIO
 from threading import RLock
 from types import FunctionType, SimpleNamespace
 from typing import Any, Self
@@ -24,6 +25,7 @@ from django.conf import settings
 from django.contrib.messages.storage import default_storage
 from django.core import signals
 from django.core.cache import close_caches
+from django.core.exceptions import RequestAborted
 from django.core.handlers import base as django_base
 from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.exception import response_for_exception
@@ -491,6 +493,28 @@ class Handler(ASGIHandler):
             return response
 
         return last
+
+    async def read_body(self, receive: Any) -> Any:
+        """Django writes any body in a temporary file, which goes to the disk past a size: only that one needs it."""
+        pieces: list[bytes] = []
+        size, more = 0, True
+        while more and size <= settings.FILE_UPLOAD_MAX_MEMORY_SIZE:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                raise RequestAborted
+            piece = message.get("body", b"")
+            pieces.append(piece)
+            size += len(piece)
+            more = message.get("more_body", False)
+        body = b"".join(pieces)
+        if size <= settings.FILE_UPLOAD_MAX_MEMORY_SIZE:
+            return BytesIO(body)
+        already = [{"type": "http.request", "body": body, "more_body": more}]
+
+        async def rest() -> Any:
+            return already.pop() if already else await receive()
+
+        return await super().read_body(rest)
 
     __call__ = _with(ASGIHandler.__call__, ThreadSensitiveContext=Context)
 
