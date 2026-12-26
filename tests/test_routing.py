@@ -2,11 +2,12 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 import pytest
-from django.http import HttpResponse
+from django.http import HttpRequest, HttpResponse
+from ninja.errors import ConfigError
 from pydantic import PydanticSchemaGenerationError
 
 from tests.shelf.models import Author
-from unchained import API, Depends, Router, Schema
+from unchained import API, Depends, Router, Schema, context, routing
 from unchained.testing import TestClient
 
 
@@ -118,3 +119,17 @@ def test_the_errors_and_responses_modules() -> None:
 
     assert (errors.HTTPError, errors.ValidationError) == (HttpError, ValidationError)
     assert responses.HTTPResponse is HttpResponse
+
+
+def test_a_response_that_cannot_be_copied(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later version of Django may keep something else in it."""
+    copied = API().create_temporal_response(HttpRequest())
+    monkeypatch.setattr(routing, "_empty", lambda content_type: None)
+    made = API().create_temporal_response(HttpRequest())
+    assert (made.content, dict(made.headers)) == (copied.content, dict(copied.headers))
+
+
+def test_no_app_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(context, "_apps", [])
+    with pytest.raises(ConfigError, match="create one with Unchained"):
+        context.get_app(HttpRequest())

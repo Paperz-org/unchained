@@ -173,8 +173,8 @@ def test_objects_shown_inside_others_do_not_cost_a_query_each(django_assert_num_
     api = client(read_schema=Detailed)
 
     def listed(count: int) -> None:
-        # how many there are, the books, their authors, their tags
-        with django_assert_num_queries(4):
+        # the books, their authors, their tags
+        with django_assert_num_queries(3):
             items = api.get("/books/").json()["items"]
         assert [(item["author"]["name"], len(item["tags"])) for item in items] == [("Ann", 1)] * count
 

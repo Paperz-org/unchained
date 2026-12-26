@@ -18,6 +18,7 @@ from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
+from ._counting import count_once
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
 
@@ -192,7 +193,10 @@ class API(Routes, ninja.NinjaAPI):
 def paginate(view_or_class: Any = None, **options: Any) -> Any:
     """ninja's `@paginate`, for a view with dependencies. Goes under `@app.get(...)`."""
     # imported late: ninja fixes the page sizes when this module is imported
-    from ninja.pagination import paginate as ninja_paginate
+    from ninja import pagination
+
+    count_once(pagination)
+    ninja_paginate = pagination.paginate
 
     if inspect.isfunction(view_or_class):
         return ninja_paginate(injectable(view_or_class))
