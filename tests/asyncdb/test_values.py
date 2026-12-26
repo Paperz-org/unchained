@@ -777,3 +777,66 @@ async def test_a_statement_with_no_rows_and_several_at_once() -> None:
         return cursor.fetchall()
 
     await same(ask)
+
+
+@pytest.mark.parametrize("day", ["infinity", "-infinity", "20000-01-01 00:00+00"])
+async def test_a_date_that_python_does_not_have(day: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(connections["default"].settings_dict, "TIME_ZONE", "Europe/Paris")
+
+    def ask(cursor: Any) -> Any:
+        used: Any = cursor.db
+        vars(used).update(timezone=PARIS, timezone_name="Europe/Paris")
+        used.ensure_timezone()
+        try:
+            with used.cursor() as other:
+                other.execute("select %s::timestamptz", [WHEN])
+                assert other.fetchone()[0].tzinfo is not UTC
+                other.execute(f"select '{day}'::timestamptz")
+                return other.fetchall()
+        finally:
+            vars(used).update(timezone=UTC, timezone_name="UTC")
+
+    await same(ask)
+    assert "datetime.timezone.utc" in await same(  # it is back
+        lambda cursor: [cursor.execute("select %s::timestamptz", [WHEN]), cursor.fetchall()][1]
+    )
+
+
+@told_types
+async def test_a_text_with_a_zero_byte() -> None:
+    def ask(_: Any) -> Any:
+        return User.objects.filter(username="a\x00b").exists()
+
+    await same(ask)
+
+
+async def test_a_transaction_written_by_hand() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.execute("begin; create temp table by_hand (n int) on commit drop; insert into by_hand values (1)")
+        cursor.execute("select n from by_hand")
+        found = cursor.fetchall()
+        cursor.execute("rollback")
+        return found
+
+    await same(ask)
+
+
+async def test_a_copy_that_fails() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.execute("create temp table numbers (n int)")
+        with cursor.copy("copy numbers from stdin") as copy:
+            copy.write_row(("not a number",))
+
+    assert "InvalidTextRepresentation" in str(await same(ask))
+
+
+@only_asyncpg
+async def test_a_reading_by_parts_of_a_cursor() -> None:
+    def ask(_: Any) -> Any:
+        used: Any = connection
+        with used.chunked_cursor() as cursor:
+            cursor.execute("select n from generate_series(1, 250) n")
+            first = cursor.fetchone(), cursor.fetchmany(3)
+            return first, sum(n for (n,) in cursor), cursor.fetchall()
+
+    assert "((1,), [(2,), (3,), (4,)])" in await same(ask)
