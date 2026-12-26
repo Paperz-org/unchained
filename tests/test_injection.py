@@ -514,6 +514,7 @@ class Found(Schema):
     ("answer", "response", "expected"),
     [
         (lambda found: found, list[Named], [{"name": "Ann"}]),
+        (lambda found: Author.objects.raw("select * from shelf_author"), list[Named], [{"name": "Ann"}]),
         (lambda found: Status(200, found), list[Named], [{"name": "Ann"}]),
         (lambda found: {"items": found, "total": 1}, Found, {"items": [{"name": "Ann"}], "total": 1}),
         (lambda found: Status(200, {"items": found, "total": 1}), Found, {"items": [{"name": "Ann"}], "total": 1}),

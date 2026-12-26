@@ -16,6 +16,7 @@ from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 
 from asgiref.sync import sync_to_async
 from django.db.models import QuerySet
+from django.db.models.query import RawQuerySet
 from django.http import HttpRequest
 from ninja import Status
 from ninja.errors import ConfigError
@@ -198,7 +199,7 @@ async def _aread(result: Any) -> None:
     if isinstance(result, Status):
         result = result.value
     for found in result.values() if type(result) is dict else (result,):
-        if isinstance(found, QuerySet):
+        if isinstance(found, QuerySet | RawQuerySet):
             await run_sync(bool, found)
 
 
