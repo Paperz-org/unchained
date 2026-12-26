@@ -33,7 +33,10 @@ class _Found:
         try:
             # as at the end of `prefetch_one_level`
             manager: Any = getattr(self.instance, self.attribute)
-            found: Any = manager.get_queryset() if self.queryset is None else manager._apply_rel_filters(self.queryset)
+            if self.queryset is None:
+                found: Any = manager.get_queryset()
+            else:  # Django 6.1 filters the one it gets
+                found = manager._apply_rel_filters(self.queryset._chain())
         finally:
             self.making.discard(me)
         found._result_cache = self.objects
