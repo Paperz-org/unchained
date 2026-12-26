@@ -18,6 +18,7 @@ from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
+from . import _rows as rows
 from . import _structs as structs
 from ._counting import count_once
 from .docs import UnchainedSwagger
@@ -139,7 +140,8 @@ class Router(Routes, ninja.Router):
         if options.get("response", NOT_SET) is NOT_SET:
             options["response"] = _returned(view_func)
         options["response"] = structs.response(options["response"], options)
-        super().add_api_operation(path, methods, injectable(view_func), **options)
+        kind = rows.listed(options["response"])
+        super().add_api_operation(path, methods, injectable(view_func, kind=kind), **options)
 
 
 class Encoder(NinjaJSONEncoder):

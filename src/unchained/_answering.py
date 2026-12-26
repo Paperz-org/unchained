@@ -28,6 +28,7 @@ from pydantic_core import PydanticSerializationError, SchemaSerializer, SchemaVa
 from ._asking import is_ninja, is_simple, validator
 from ._prefetching import list_of
 from ._reading import is_column
+from ._rows import Rows
 from ._structs import write
 
 _ninja: Any = Operation._result_to_response
@@ -220,6 +221,9 @@ def _for(result: Any, status: Any, model: Any) -> tuple[Any, Direct] | None:
     if not declared or declared[1] is isinstance(result, Model):
         return None
     values: Any = result if isinstance(result, Model) else [*result]
+    if type(result) is Rows:
+        direct = _direct(declared[0], True, result.model)
+        return (values, direct) if direct else None
     kinds: list[Any] = [type(result)] if isinstance(result, Model) else [*{*map(type, values)}]
     direct = _direct(*declared, kinds[0]) if len(kinds) == 1 and issubclass(kinds[0], Model) else None
     return (values, direct) if direct else None

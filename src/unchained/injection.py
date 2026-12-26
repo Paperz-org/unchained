@@ -21,6 +21,7 @@ from django.http import HttpRequest
 from ninja import Status
 from ninja.errors import ConfigError
 
+from . import _rows as rows
 from . import _structs as structs
 from .asyncdb import run_sync
 from .custom import BaseCustom
@@ -195,17 +196,29 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
-async def _aread(result: Any) -> None:
-    """Read the lists that a view returns: ninja would do it where Django forbids it."""
+def _read(result: Any, kind: Any) -> Any:
+    return rows.read(result, kind) if rows.can_read(result, kind) else result
+
+
+async def _aread(result: Any, kind: Any) -> Any:
+    """What a view returns, with its lists read: ninja would do it where Django forbids it."""
+    if rows.can_read(result, kind):
+        return await run_sync(rows.read, result, kind)
+    answer = result
     if isinstance(result, Status):
         result = result.value
     for found in result.values() if type(result) is dict else (result,):
         if isinstance(found, QuerySet | RawQuerySet):
             await run_sync(bool, found)
+    return answer
 
 
-def injectable(view: Call, is_paginated: bool = False) -> Call:
-    """The view as ninja calls it: `view(request, **everything parsed from the request)`."""
+def injectable(view: Call, is_paginated: bool = False, kind: Any = None) -> Call:
+    """
+    The view as ninja calls it: `view(request, **everything parsed from the request)`.
+
+    `kind` is what it answers a list of, if it does.
+    """
     if hasattr(view, "_injected"):
         return view
 
@@ -245,7 +258,7 @@ def injectable(view: Call, is_paginated: bool = False) -> Call:
                 arguments = await asked.aarguments(view, stack) if stack else asked.given(_needs(view))
                 result = await _acall(view, arguments)
                 if not is_paginated:  # only a page would be read
-                    await _aread(result)
+                    return await _aread(result, kind)
                 return result
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
@@ -254,9 +267,9 @@ def injectable(view: Call, is_paginated: bool = False) -> Call:
 
         def answer(request: HttpRequest, **values: Any) -> Any:
             if not injected:
-                return view(**_Asked(view, request, values).given(_needs(view)))
+                return _read(view(**_Asked(view, request, values).given(_needs(view))), kind)
             with _resolved(view, request, values) as arguments:
-                return view(**arguments)
+                return _read(view(**arguments), kind)
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = answer
