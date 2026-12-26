@@ -8,7 +8,7 @@ parses, validates and documents all of it, then the dependencies are called with
 
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cache, wraps
 from inspect import Parameter
@@ -133,9 +133,8 @@ class _Asked:
     results: dict[Call, Any] = field(default_factory=dict)
 
     def given(self, needs: Needs) -> dict[str, Any]:
-        return {name: self.parsed[name] for name in needs.parsed if name in self.parsed} | dict.fromkeys(
-            needs.requests, as_request(self.request)
-        )
+        given = {name: self.parsed[name] for name in needs.parsed if name in self.parsed}
+        return given | dict.fromkeys(needs.requests, as_request(self.request)) if needs.requests else given
 
     def arguments(self, call: Call, stack: ExitStack) -> dict[str, Any]:
         needs = _needs(call)
@@ -206,6 +205,7 @@ def injectable(view: Call) -> Call:
                     f"{view}: the parameter {name!r} is declared in two different ways, `{parsed[name]}` and `{param}`"
                 )
 
+    injected = bool(_needs(view).injected)
     # ninja looks at the kind of function it gets
     wrapper: Call
     if inspect.isasyncgenfunction(view):
@@ -228,7 +228,9 @@ def injectable(view: Call) -> Call:
     elif any(map(_is_async, _tree(view))):
 
         async def aanswer(request: HttpRequest, **values: Any) -> Any:
-            async with _aresolved(view, request, values) as arguments:
+            asked = _Asked(view, request, values)
+            async with AsyncExitStack() if injected else nullcontext() as stack:
+                arguments = await asked.aarguments(view, stack) if stack else asked.given(_needs(view))
                 result = await _acall(view, arguments)
                 if isinstance(result, QuerySet):
                     await run_sync(bool, result)  # reads it: ninja would do it where Django forbids it
@@ -239,6 +241,8 @@ def injectable(view: Call) -> Call:
     else:
 
         def answer(request: HttpRequest, **values: Any) -> Any:
+            if not injected:
+                return view(**_Asked(view, request, values).given(_needs(view)))
             with _resolved(view, request, values) as arguments:
                 return view(**arguments)
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")

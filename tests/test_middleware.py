@@ -167,6 +167,68 @@ def test_middleware_with_async_code_or_a_choice_stay_async(tmp_path: Path, extra
     assert asked(tmp_path, "[status, trips['all']]") == [200, trips]
 
 
+def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
+    write(tmp_path, "urlpatterns = []")
+    script = """
+    import asyncio, itertools, logging
+    from django.conf import settings
+    settings.configure(ROOT_URLCONF="main")
+    logging.disable(logging.CRITICAL)
+    from django.core.exceptions import PermissionDenied
+    from django.core.handlers.exception import convert_exception_to_response
+    from django.http import Http404, HttpRequest, HttpResponse
+    from django.utils.deprecation import MiddlewareMixin
+    from unchained._asgi import Direct
+
+    def step(name, asking, answering):
+        class Step(MiddlewareMixin):
+            def process_request(self, request):
+                seen.append(f"{name} in")
+                if asking == "raises":
+                    raise PermissionDenied
+                return HttpResponse(name) if asking == "answers" else None
+
+            def process_response(self, request, response):
+                seen.append(f"{name} out {response.status_code}")
+                if answering == "raises":
+                    raise Http404
+                return HttpResponse(name, status=201) if answering == "replaces" else response
+        return Step
+
+    async def view(request):
+        seen.append("view")
+        if request.fails:
+            raise PermissionDenied
+        return HttpResponse("view")
+
+    def chain(steps, direct):
+        handler = convert_exception_to_response(view)
+        for number, how in enumerate(steps):
+            kind = step(str(number), *how)
+            if direct and number != 1:  # one that is not in the loop, between those that are
+                kind = type("Fast", (Direct, kind), {})
+            handler = convert_exception_to_response(kind(handler))
+        return handler
+
+    hows = [*itertools.product(["", "raises", "answers"], ["", "raises", "replaces"])]
+    different, count = [], 0
+    for steps in itertools.product(hows, repeat=3):
+        for fails in (False, True):
+            found = []
+            for direct in (False, True):
+                seen = []
+                request = HttpRequest()
+                request.fails = fails
+                response = asyncio.run(chain(steps, direct)(request))
+                found.append((seen, response.status_code, response.content))
+            count += 1
+            if found[0] != found[1]:
+                different.append([steps, found])
+    result = [count, different[:3]]
+    """
+    assert probe(tmp_path, script) == [1458, []]
+
+
 def test_the_order_is_the_same(tmp_path: Path) -> None:
     write(tmp_path, source("Plain", "OwnAsync", "NoSteps"))
     seen = asked(tmp_path, "main.seen")

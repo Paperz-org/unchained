@@ -10,45 +10,108 @@ import os
 from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
+from inspect import iscoroutine
 from threading import RLock
 from types import FunctionType, SimpleNamespace
-from typing import Any
+from typing import Any, Self
+from weakref import WeakKeyDictionary
 
-from asgiref.sync import AsyncToSync, SyncToAsync, markcoroutinefunction, sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, ThreadSensitiveContext, markcoroutinefunction, sync_to_async
 from django.conf import settings
 from django.contrib.messages.storage import default_storage
 from django.core import signals
 from django.core.cache import close_caches
 from django.core.handlers import base as django_base
 from django.core.handlers.asgi import ASGIHandler
+from django.core.handlers.exception import response_for_exception
 from django.db import close_old_connections, connections, reset_queries
-from django.http.response import HttpResponseBase
+from django.http import request as django_request
+from django.http.response import HttpResponseBase, ResponseHeaders
 from django.utils.deprecation import MiddlewareMixin
 from django.utils.functional import SimpleLazyObject, empty
 from django.utils.module_loading import import_string
 
 base: Any = django_base  # its stubs lack what is used here
 
+# the same few texts for each request
+
+_convert: Any = ResponseHeaders._convert_to_charset
+_converted = lru_cache(1024)(partial(_convert, None))
+
+
+def _convert_to_charset(self: Any, value: Any, charset: str, mime_encode: bool = False) -> Any:
+    if type(value) is str and len(value) < 100:
+        return _converted(value, charset, mime_encode)
+    return _convert(self, value, charset, mime_encode)
+
+
+_headers: Any = ResponseHeaders
+_headers._convert_to_charset = _convert_to_charset
+_hosts: Any = django_request
+_hosts.split_domain_port = lru_cache(256)(django_request.split_domain_port)
+
 # middleware
 
 
 class Direct:
-    """In front of a middleware of Django: its steps are run without a thread, unless they `block`."""
+    """
+    In front of a middleware of Django: its steps are run without a thread, unless they `block`.
+
+    Those that follow each other are run by the first of them, in a loop: the result is that of
+    Django, where each calls the next one.
+    """
 
     get_response: Any
+    #: this one and those after it, then what comes next
+    steps: tuple[Any, ...]
+    after: Any
+
+    def __init__(self, get_response: Any) -> None:
+        middleware: Any = super()
+        middleware.__init__(get_response)
+        # Django puts each in a function that turns errors into responses
+        following = getattr(get_response, "__wrapped__", None)
+        ask, answer = getattr(self, "process_request", None), getattr(self, "process_response", None)
+        blocks = None if type(self).blocks is Direct.blocks else self.blocks
+        step = ask, answer, blocks
+        if isinstance(following, Direct):
+            self.steps, self.after = (step, *following.steps), following.after
+        else:
+            self.steps, self.after = (step,), get_response
 
     def blocks(self, request: Any) -> bool:
         """Whether `process_response` can wait for something."""
         return False
 
     async def __acall__(self, request: Any) -> Any:
-        # not declared on this class, which would hide those of the middleware
-        ask, answer = getattr(self, "process_request", None), getattr(self, "process_response", None)
-        response = (ask(request) if ask else None) or await self.get_response(request)
-        if not answer:
-            return response
-        return await sync_to_async(answer)(request, response) if self.blocks(request) else answer(request, response)
+        response, passed = None, 0
+        try:
+            for ask, _, _ in self.steps:
+                passed += 1
+                if ask and (response := ask(request)):
+                    if iscoroutine(response):
+                        response = await response
+                    break
+            else:
+                response = await self.after(request)
+        except Exception as error:  # noqa: BLE001 - as Django does
+            response = await _failed(request, error)
+            passed -= 1  # its own answer is not asked for
+        for _, answer, blocks in reversed(self.steps[:passed]):
+            if answer:
+                try:
+                    if blocks and blocks(request):
+                        response = await sync_to_async(answer)(request, response)
+                    else:
+                        response = answer(request, response)
+                except Exception as error:  # noqa: BLE001
+                    response = await _failed(request, error)
+        return response
+
+
+def _failed(request: Any, error: Exception) -> Any:
+    return sync_to_async(response_for_exception, thread_sensitive=False)(request, error)
 
 
 class DirectSession(Direct):
@@ -93,23 +156,24 @@ class DirectCsrf(Direct):
         return await sync_to_async(check)(request, view, args, kwargs)  # reads the form
 
 
-class DirectWhiteNoise:
+class DirectWhiteNoise(Direct):
     sync_capable = False
     async_capable = True
     files: dict[str, Any]
     serve: Any
 
     def __init__(self, get_response: Any) -> None:
-        middleware: Any = super()
-        middleware.__init__(get_response)
+        super().__init__(get_response)
         self.get_response = get_response
         this: Any = self
         markcoroutinefunction(this)
 
+    def process_request(self, request: Any) -> Any:
+        file = self.files.get(request.path_info)
+        return sync_to_async(self.serve)(file, request) if file else None
+
     async def __call__(self, request: Any) -> Any:
-        if file := self.files.get(request.path_info):
-            return await sync_to_async(self.serve)(file, request)
-        return await self.get_response(request)
+        return await self.__acall__(request)
 
 
 DIRECT: dict[str, type] = {
@@ -170,9 +234,18 @@ def _loader(paths: list[str]) -> Callable[[str], Any]:
 _CLEANING = {reset_queries, close_old_connections, close_caches, base.reset_urlconf}
 
 
+_listening: dict[tuple[Any, Any], tuple[list[Any], bool]] = {}
+
+
 def _only_cleans(signal: Any, sender: Any) -> bool:
+    """Whether a signal has no other receivers than Django's; found again when they change."""
+    known = _listening.get((signal, sender))
+    if known and known[0] == signal.receivers and not signal._dead_receivers:
+        return known[1]
     receivers, async_receivers = signal._live_receivers(sender)
-    return not async_receivers and _CLEANING.issuperset(receivers)
+    cleans = not async_receivers and _CLEANING.issuperset(receivers)
+    _listening[signal, sender] = [*signal.receivers], cleans
+    return cleans
 
 
 class Worker(ThreadPoolExecutor):
@@ -203,17 +276,78 @@ def _clean() -> None:
 _workers: deque[Worker] = deque(maxlen=min(32, (os.cpu_count() or 1) + 4))
 
 
-def _worker() -> Worker | None:
-    """That of the request, unless its sync code runs elsewhere."""
+class Context(ThreadSensitiveContext):
+    """That of a request: it has a thread once some code asks for one."""
+
+    def is_clean(self) -> bool:
+        """Whether its thread has no connection to clean, for instance because it has run nothing."""
+        worker = _executors.get(self)
+        return worker is None or (isinstance(worker, Worker) and (worker.last is None or worker.cleaned == worker.jobs))
+
+    async def __aenter__(self) -> Self:
+        self.enter()
+        return self
+
+    async def __aexit__(self, exc: object, value: object, tb: object) -> None:
+        await self.leave()
+
+    def enter(self) -> None:
+        if SyncToAsync.thread_sensitive_context.get(None) is None:  # else this request is part of another
+            self.token = SyncToAsync.thread_sensitive_context.set(self)
+
+    async def leave(self) -> None:
+        if not self.token:
+            return
+        worker = _executors.get(self)
+        if worker is None:
+            SyncToAsync.thread_sensitive_context.reset(self.token)
+        elif not isinstance(worker, Worker) or not (worker.last is None or worker.last.done()):
+            # one still at work, for a request that was cancelled, is left to asgiref
+            asgiref: Any = super()
+            await asgiref.__aexit__(None, None, None)
+            return
+        else:
+            # what outlives the request gets a thread of its own
+            del _executors[self]
+            SyncToAsync.thread_sensitive_context.reset(self.token)
+            worker.last = None
+            worker.jobs = worker.cleaned = 0
+            if len(_workers) == _workers.maxlen:
+                worker.shutdown(wait=False)
+            else:
+                _workers.append(worker)
+        self.token = None
+
+
+class _Executors(WeakKeyDictionary[Any, Any]):
+    """Where asgiref looks for the thread of a context."""
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        if type(key) is not Context or not key.token:
+            return False
+        self[key] = _workers.pop() if _workers else Worker()
+        return True
+
+
+_executors = _Executors()
+
+
+_asgiref: Any = SyncToAsync
+_executors.update(_asgiref.context_to_thread_executor)
+_asgiref.context_to_thread_executor = _executors
+
+
+def _request() -> Context | None:
+    """The context of the request, unless its sync code runs elsewhere."""
     context = SyncToAsync.thread_sensitive_context.get(None)
-    worker = SyncToAsync.context_to_thread_executor.get(context) if context else None
-    return worker if isinstance(worker, Worker) and not getattr(AsyncToSync.executors, "current", None) else None
+    return context if type(context) is Context and not getattr(AsyncToSync.executors, "current", None) else None
 
 
 def _is_clean() -> bool:
-    """Whether the thread of the request has no connection to clean, for instance because it has run nothing."""
-    worker = _worker()
-    return worker is not None and (worker.last is None or worker.cleaned == worker.jobs)
+    context = _request()
+    return context is not None and context.is_clean()
 
 
 async def _started(sender: Any, **named: Any) -> Any:
@@ -236,22 +370,25 @@ def _tidy(sender: Any) -> None:
 _close = _with(HttpResponseBase.close, signals=SimpleNamespace(request_finished=SimpleNamespace(send=_tidy)))
 
 
+def _opened_nothing(response: Any) -> bool:
+    """Whether closing a response has no connection to close, which would need a thread."""
+    return (
+        len(response._resource_closers) <= 1  # the request; more are files
+        and _only_cleans(signals.request_finished, response._handler_class)
+        and not connections.all(initialized_only=True)
+    )
+
+
 def _closing(close: Any) -> Callable[[], Awaitable[None]]:
     response = close.__self__
 
     async def closed() -> None:
-        if (
-            _is_clean()
-            and len(response._resource_closers) <= 1  # the request; more are files
-            and _only_cleans(signals.request_finished, response._handler_class)
-            and not connections.all(initialized_only=True)
-        ):
-            if type(response).close is HttpResponseBase.close:
-                _close(response)
-            else:
-                close()
-        else:
+        if not (_is_clean() and _opened_nothing(response)):
             await sync_to_async(close)()
+        elif type(response).close is HttpResponseBase.close:
+            _close(response)
+        else:
+            close()
 
     return closed
 
@@ -281,8 +418,7 @@ class Handler(ASGIHandler):
 
     def make_view_atomic(self, view: Any) -> Any:
         atomic: Any = super().make_view_atomic(view)
-        worker = None if base.iscoroutinefunction(atomic) else _worker()
-        if worker is None:
+        if base.iscoroutinefunction(atomic) or (context := _request()) is None:
             return atomic
 
         def last(request: Any, *args: Any, **values: Any) -> Any:
@@ -291,33 +427,15 @@ class Handler(ASGIHandler):
             modified = getattr(getattr(request, "session", None), "modified", False)
             if not getattr(response, "streaming", True) and not hasattr(response, "render") and not modified:
                 close_old_connections()
-                worker.cleaned = worker.jobs
+                if isinstance(worker := _executors.get(context), Worker):
+                    worker.cleaned = worker.jobs
             return response
 
         return last
 
-    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
-        context = SyncToAsync.thread_sensitive_context.get()
-        workers = SyncToAsync.context_to_thread_executor
-        if context in workers:  # this request is part of another
-            await self._handle(scope, receive, send)
-            return
-        worker = workers[context] = _workers.pop() if _workers else Worker()
-        try:
-            await self._handle(scope, receive, send)
-        finally:
-            # one still at work, for a request that was cancelled, is left to asgiref
-            if worker.last is None or worker.last.done():
-                # what outlives the request gets a thread of its own
-                del workers[context]
-                worker.last = None
-                worker.jobs = worker.cleaned = 0
-                if len(_workers) == _workers.maxlen:
-                    worker.shutdown(wait=False)
-                else:
-                    _workers.append(worker)
+    __call__ = _with(ASGIHandler.__call__, ThreadSensitiveContext=Context)
 
-    _handle = _with(
+    handle = _with(
         ASGIHandler.handle,
         __builtins__={**vars(builtins), "__build_class__": _build_class},
         sync_to_async=_closing,

@@ -4,11 +4,14 @@ import inspect
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import fields, is_dataclass
+from functools import cache
+from http.cookies import SimpleCookie
 from typing import Any, TypedDict, Unpack
 
 import ninja
 from django.db.models import Model, QuerySet
-from django.http.response import HttpResponseBase
+from django.http import HttpRequest, HttpResponse
+from django.http.response import HttpResponseBase, ResponseHeaders
 from django.utils.text import slugify
 from ninja.constants import NOT_SET, NOT_SET_TYPE
 from ninja.renderers import JSONRenderer
@@ -149,6 +152,17 @@ class Renderer(JSONRenderer):
     encoder_class = Encoder
 
 
+@cache
+def _empty(content_type: str) -> dict[str, Any] | None:
+    """What an empty response holds, unless this version of Django keeps something unknown in it."""
+    state = {**vars(HttpResponse("", content_type=content_type))}
+    others = [value for name, value in state.items() if name not in _OF_ONE]
+    return state if _OF_ONE <= state.keys() and all(isinstance(one, str | bool | None) for one in others) else None
+
+
+_OF_ONE = {"headers", "cookies", "_resource_closers", "_container"}
+
+
 class API(Routes, ninja.NinjaAPI):
     """ninja's API: `API(title=..., version=..., auth=...)`."""
 
@@ -161,6 +175,18 @@ class API(Routes, ninja.NinjaAPI):
     @property
     def _target(self) -> "API":
         return self
+
+    def create_temporal_response(self, request: HttpRequest) -> HttpResponse:
+        """ninja's: an empty response for each request, copied instead of made again."""
+        content_type = self.get_content_type()
+        state = _empty(content_type)
+        if state is None:
+            return HttpResponse("", content_type=content_type)
+        response = object.__new__(HttpResponse)
+        headers: Any = object.__new__(ResponseHeaders)
+        headers._store = {**state["headers"]._store}
+        vars(response).update(state, headers=headers, cookies=SimpleCookie(), _resource_closers=[], _container=[b""])
+        return response
 
 
 def paginate(view_or_class: Any = None, **options: Any) -> Any:
