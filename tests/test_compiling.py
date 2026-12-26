@@ -135,7 +135,7 @@ def test_a_column_with_its_own_text() -> None:
 
     integer: Any = models.IntegerField
 
-    class Plus(integer):
+    class Plus(integer):  # type: ignore[misc]
         def select_format(self, compiler: Any, sql: str, params: Any) -> Any:
             return f"{sql} + %s", [*params, 1]
 

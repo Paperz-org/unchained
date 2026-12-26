@@ -1,4 +1,5 @@
 import asyncio
+import gc
 from collections.abc import AsyncGenerator, Generator
 from typing import Any
 
@@ -60,3 +61,24 @@ async def broken_stop() -> AsyncGenerator[None]:
 )
 def test_lifespan(function: LifespanFunction | None, events: list[str]) -> None:
     assert serve(function) == [*events, "http"]
+
+
+def test_startup_objects_are_not_collected_while_it_runs() -> None:
+    frozen: list[int] = []
+
+    async def main() -> None:
+        async def send(message: Message) -> None:
+            frozen.append(gc.get_freeze_count())
+
+        async def receive() -> Message:
+            return {}
+
+        async def app(*_: Any) -> None: ...
+
+        before = gc.get_freeze_count()
+        await Lifespan(app)({"type": "lifespan"}, receive, send)
+        started, stopped = frozen
+        assert started > before
+        assert stopped == 0
+
+    asyncio.run(main())
