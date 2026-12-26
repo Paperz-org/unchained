@@ -542,6 +542,14 @@ async def test_the_sizes_of_columns() -> None:
     await same(ask)
 
 
+async def test_the_types_of_columns() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.execute("select 1 as a, 'x'::text, array[1], now(), '{}'::jsonb, null::pg_lsn, null::pg_class")
+        return [(column.name, column.type_display, len(column)) for column in cursor.description]
+
+    await same(ask)
+
+
 async def test_queries_are_logged() -> None:
     def ask(cursor: Any) -> Any:
         connection.force_debug_cursor = True

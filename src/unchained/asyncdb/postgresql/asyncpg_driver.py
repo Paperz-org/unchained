@@ -234,7 +234,7 @@ def _statements(query: str) -> list[str]:
 # results
 
 
-class Column(NamedTuple):
+class _Column(NamedTuple):
     name: str
     type_code: int
     display_size: None = None
@@ -242,6 +242,13 @@ class Column(NamedTuple):
     precision: None = None
     scale: None = None
     null_ok: None = None
+
+
+class Column(_Column):
+    """As that of psycopg, which has seven values and an attribute more."""
+
+    #: the name of the type, that Django reads since 6.1; asyncpg does not tell its size
+    type_display: str
 
 
 class _Result(NamedTuple):
@@ -571,6 +578,9 @@ class Connection:
 
     def _describe(self, statement: Any) -> tuple[list[Column] | None, list[Any]]:
         columns = [Column(one.name, one.type.oid) for one in statement._get_attributes()]
+        for column in columns:
+            known = self.adapters.types.get(column.type_code)
+            column.type_display = known.get_type_display(column.type_code, -1) if known else str(column.type_code)
         loads: list[Any] = []
         tx = Transformer(self)
         for index, column in enumerate(columns):
