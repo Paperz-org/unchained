@@ -139,6 +139,7 @@ addopts = "-n 3"
 source = ["unchained"]
 branch = true
 patch = ["subprocess"]
+concurrency = ["greenlet", "thread"]
 sigterm = true
 
 [tool.coverage.report]

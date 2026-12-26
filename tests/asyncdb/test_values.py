@@ -16,7 +16,7 @@ import psycopg
 import pytest
 from django.conf import settings
 from django.contrib.auth.models import Group, User
-from django.db import DatabaseError, connection, connections, models
+from django.db import DatabaseError, InterfaceError, ProgrammingError, connection, connections, models
 from django.db.backends.postgresql.psycopg_any import DateRange, DateTimeTZRange, Inet, Jsonb, NumericRange
 from django.db.models import Count, F, Value
 from django.db.models.functions import Cast, Concat
@@ -169,6 +169,7 @@ READ = [
 ]
 
 DRIVER = settings.DATABASES["default"].get("OPTIONS", {}).get("driver")
+only_asyncpg = pytest.mark.skipif(DRIVER == "psycopg", reason="SQLAlchemy's cursor for psycopg tells less")
 told_types = pytest.mark.skipif(DRIVER == "psycopg", reason="how asyncpg asks")
 
 Ask = Callable[[Any], Any]
@@ -729,3 +730,50 @@ async def test_errors_have_the_class_of_their_code() -> None:
             cursor.execute(query)
 
         assert await run_sync(told, ask) == await asyncio.to_thread(told, ask), code
+
+
+# What a cursor tells
+
+
+@only_asyncpg
+async def test_what_a_cursor_tells() -> None:
+    def ask(cursor: Any) -> Any:
+        told: list[Any] = []
+        for query, params in (
+            ("select n from generate_series(1, 5) n where n > %s", [1]),
+            ("select 1 where false", None),
+        ):
+            cursor.execute(query, params)
+            told.append((cursor.rownumber, cursor.rowcount, cursor.statusmessage, cursor.fetchone(), cursor.rownumber))
+            told.append((cursor.fetchmany(2), cursor.rownumber, cursor.fetchall(), cursor.fetchone()))
+        cursor.execute("select %s::text", ["it's"])
+        return told, cursor._query.query.decode()
+
+    assert "SELECT 4" in str(await same(ask))
+
+
+async def test_a_cursor_that_is_closed() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.close()
+        with pytest.raises(InterfaceError, match="the cursor is closed"):
+            cursor.execute("select 1")
+
+    await same(ask)
+
+
+@pytest.mark.parametrize("params", [[1], [1, 2, 3], []])
+async def test_as_many_parameters_as_places(params: list[int]) -> None:
+    def ask(cursor: Any) -> None:
+        with pytest.raises(ProgrammingError, match=f"has 2 placeholders but {len(params)} parameters"):
+            cursor.execute("select %s, %s", params)
+
+    await same(ask)
+
+
+@only_asyncpg
+async def test_a_statement_with_no_rows_and_several_at_once() -> None:
+    def ask(cursor: Any) -> Any:
+        cursor.execute("create temp table several (n int); insert into several values (1), (2); select n from several")
+        return cursor.fetchall()
+
+    await same(ask)

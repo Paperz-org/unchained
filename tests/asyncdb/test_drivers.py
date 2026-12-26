@@ -182,3 +182,9 @@ async def test_pgbouncer_without_the_setting() -> None:
 
     await asyncio.gather(*[run_sync(ask, client) for client in range(8)])
     assert all("DISABLE_SERVER_SIDE_CURSORS=True" in error for error in failed), failed
+
+
+@only_asyncpg
+async def test_a_level_of_isolation_that_does_not_exist() -> None:
+    with pytest.raises(ImproperlyConfigured, match="Invalid transaction isolation level 9"):
+        await run_sync((await run_sync(wrapper, {"isolation_level": 9})).connect)
