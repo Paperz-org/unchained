@@ -199,10 +199,10 @@ def paginate(view_or_class: Any = None, **options: Any) -> Any:
     ninja_paginate = pagination.paginate
 
     if inspect.isfunction(view_or_class):
-        return ninja_paginate(injectable(view_or_class))
+        return ninja_paginate(injectable(view_or_class, is_paginated=True))
 
     def decorate(view: Call) -> Any:
         given = () if view_or_class is None else (view_or_class,)
-        return ninja_paginate(*given, **options)(injectable(view))
+        return ninja_paginate(*given, **options)(injectable(view, is_paginated=True))
 
     return decorate

@@ -192,7 +192,7 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
-def injectable(view: Call) -> Call:
+def injectable(view: Call, is_paginated: bool = False) -> Call:
     """The view as ninja calls it: `view(request, **everything parsed from the request)`."""
     if hasattr(view, "_injected"):
         return view
@@ -232,7 +232,7 @@ def injectable(view: Call) -> Call:
             async with AsyncExitStack() if injected else nullcontext() as stack:
                 arguments = await asked.aarguments(view, stack) if stack else asked.given(_needs(view))
                 result = await _acall(view, arguments)
-                if isinstance(result, QuerySet):
+                if isinstance(result, QuerySet) and not is_paginated:  # only a page of it would be
                     await run_sync(bool, result)  # reads it: ninja would do it where Django forbids it
                 return result
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")

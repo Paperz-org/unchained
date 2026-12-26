@@ -2,7 +2,7 @@ import asyncio
 import gc
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import ninja
 import pytest
@@ -14,6 +14,7 @@ from django.test import AsyncRequestFactory, RequestFactory
 from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 
+from tests.shelf.models import Author
 from unchained import API, BaseState, Depends, Field, Header, Query, QueryParams, Request, Router, Schema, paginate
 from unchained.dependencies import BaseCustom
 from unchained.injection import automatic, injectable
@@ -469,6 +470,23 @@ def test_paginate(decorator: Any) -> None:
         return [user, q, "third"]
 
     assert get(decorator(view), "/?limit=2&q=x").json() == {"items": ["user:anonymous", "x"], "count": 3}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("decorator", [paginate, paginate()])
+def test_paginate_an_async_view(decorator: Any) -> None:
+    Author.objects.bulk_create([Author(name=str(n)) for n in range(5)])
+    found: Any = Author.objects.order_by("pk")
+
+    class Named(Schema):
+        name: str
+
+    async def view(user: Annotated[str, Depends(user)]) -> list[Named]:
+        return cast("list[Named]", found)
+
+    answer = get(decorator(view), "/?limit=2&offset=1").json()
+    assert answer == {"items": [{"name": "1"}, {"name": "2"}], "count": 5}
+    assert found._result_cache is None  # only a page was read
 
 
 # markers of one's own
