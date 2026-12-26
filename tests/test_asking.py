@@ -443,7 +443,12 @@ def test_a_body_is_read_as_json_does(name: str, embed: bool, monkeypatch: pytest
     bodies = [b'{"other": 1, "sent": ' + raw + b"}" for raw in RAW] if embed else RAW
     read: list[Any] = []
     usual = _asking._read
-    monkeypatch.setattr(_asking, "_read", lambda *asked: read.append(usual(*asked)) or read[-1])
+
+    def followed(*asked: Any) -> Any:
+        read.append(usual(*asked))
+        return read[-1]
+
+    monkeypatch.setattr(_asking, "_read", followed)
 
     def answers() -> list[Any]:
         found = [client.post("/", data=body, content_type="application/json") for body in bodies]

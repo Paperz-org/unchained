@@ -94,7 +94,7 @@ class _Ways:
         #: for the addresses that are those of a route without parameters
         self.whole: dict[str, tuple[list[_Way], list[tuple[Any, list[Any]]]]] = {}
         #: with their patterns now: some may be added later
-        self.including = [(resolver, (), [*resolver.url_patterns])]
+        self.including: list[tuple[Any, tuple[str, ...], list[Any]]] = [(resolver, (), [*resolver.url_patterns])]
         seen = {id(resolver)}
         for way in self.ways:
             for place, one in enumerate(way.patterns[:-1]):
@@ -170,11 +170,11 @@ def _follow(resolver: Any, path: str) -> Any:
 
 def _learn(resolver: Any, path: str, match: Any) -> None:
     """Keep what Django gave, for the next address of the same route."""
-    pattern = match.tried[-1][-1] if match.tried else None
     known: _Ways | None = vars(resolver).get("_unchained_ways")
-    if known and type(match) is resolvers.ResolverMatch and pattern:
+    start = resolver.pattern.match(path)
+    if known and start and type(match) is resolvers.ResolverMatch and match.tried:
         chain = tuple(match.tried[-1])
-        for way in known.narrow(resolver.pattern.match(path)[0])[0]:
+        for way in known.narrow(start[0])[0]:
             if way.is_simple and way.patterns == chain:
                 way.known.update(vars(match), app_names=[*match.app_names], namespaces=[*match.namespaces])
 

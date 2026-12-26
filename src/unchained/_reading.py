@@ -44,7 +44,7 @@ _STORED = {DeferredAttribute, ForeignKeyDeferredAttribute}
 
 
 @cache
-def _columns(kind: Any) -> list[str] | None:
+def columns(kind: Any) -> list[str] | None:
     """The attributes of a model, when making one from a row is only storing them."""
     names = [field.attname for field in kind._meta.concrete_fields]
     usual = (
@@ -60,7 +60,7 @@ def _columns(kind: Any) -> list[str] | None:
 
 
 def _new_from_db(cls: Any, db: Any, field_names: Any, values: Any, **options: Any) -> Any:
-    names = _columns(cls)
+    names = columns(cls)
     if (
         names is None
         or len(values) != len(names)

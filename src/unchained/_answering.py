@@ -27,7 +27,7 @@ from pydantic_core import PydanticSerializationError, SchemaSerializer, SchemaVa
 
 from ._asking import is_ninja, is_simple, validator
 from ._prefetching import related
-from ._reading import is_column
+from ._reading import columns, is_column
 
 _ninja: Any = Operation._result_to_response
 _NATIVE = {"int", "float", "bool", "str"}
@@ -36,6 +36,8 @@ _NATIVE = {"int", "float", "bool", "str"}
 class Direct(NamedTuple):
     validate: Any
     serializer: Any
+    #: the same for the values of a row alone, when the answer has nothing else
+    row: tuple[Any, Any] | None
     #: whether `json` and pydantic write its values alike: they don't for dates
     native: bool
     floats: bool
@@ -159,6 +161,46 @@ def _declared(response_model: Any) -> tuple[Any, bool] | None:
     return (schema, many) if schema.__pydantic_complete__ else None
 
 
+def _row(model: Any, kind: Any, many: bool) -> tuple[Any, Any] | None:
+    """
+    To read the dictionary where an object of Django has its columns, and make no object of the schema.
+
+    One that is not loaded is missing there: the object is then read as usual, which loads it.
+    """
+    if (
+        columns(kind) is None
+        or kind.__getattribute__ is not object.__getattribute__
+        or model["type"] != "model"
+        or any(model.get(option) for option in ("custom_init", "post_init", "serialization"))
+        or model["schema"].get("computed_fields")
+    ):
+        return None
+    fields = {}
+    for name, field in model["schema"]["fields"].items():
+        inside = field["schema"]
+        # one that writes itself may be a method, and gets the object
+        if not is_column(kind, field.get("validation_alias", name)) or "'serialization'" in repr(inside):
+            return None
+        if inside["type"] == "default":
+            if inside.get("on_error", "raise") != "raise":
+                return None
+            inside = inside["schema"]
+        fields[name] = {
+            **{option: value for option, value in field.items() if option != "frozen"},
+            "type": "typed-dict-field",
+            "schema": inside,
+            "required": True,
+        }
+    whole: Any = {"type": "typed-dict", "fields": fields}
+    if "config" in model:
+        whole["config"] = model["config"]
+    if many:
+        whole = {"type": "list", "items_schema": whole}
+    read: Any = SchemaValidator
+    write: Any = SchemaSerializer
+    return read(whole).validate_python, write(whole)
+
+
 @cache
 def _direct(schema: Any, many: bool, kind: Any) -> Direct | None:
     """How to answer with objects of a model."""
@@ -172,7 +214,7 @@ def _direct(schema: Any, many: bool, kind: Any) -> Direct | None:
     if (validate := validator(whole)) is None:
         return None
     types = _types(model)
-    return Direct(validate, SchemaSerializer(whole), types <= _NATIVE, "float" in types)
+    return Direct(validate, SchemaSerializer(whole), _row(model, kind, many), types <= _NATIVE, "float" in types)
 
 
 @cache
@@ -213,7 +255,7 @@ def _plain(response_model: Any) -> Direct | None:
     types = _types(schema)
     make: Any = SchemaValidator
     return Direct(
-        make(schema, config).validate_python, SchemaSerializer(schema, config), types <= _NATIVE, "float" in types
+        make(schema, config).validate_python, SchemaSerializer(schema, config), None, types <= _NATIVE, "float" in types
     )
 
 
@@ -258,12 +300,21 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         and temporal_response.charset == "utf-8"
     )
     try:
-        valid = direct.validate(values, context=context)
-        content = direct.serializer.to_json(valid, **options) if to_json else None
+        serializer = direct.serializer
+        valid = None
+        if direct.row and not self.exclude_defaults:
+            validate, serializer = direct.row
+            try:
+                valid = validate([*map(vars, values)] if type(values) is list else vars(values), context=context)
+            except ValidationError:
+                serializer = direct.serializer
+        if valid is None:
+            valid = direct.validate(values, context=context)
+        content = serializer.to_json(valid, **options) if to_json else None
         # a null may be an infinite number, that `json` writes
         if content is None or (direct.floats and b"null" in content):
             to_json = False
-            content = direct.serializer.to_python(valid, **options)
+            content = serializer.to_python(valid, **options)
     except (ValidationError, PydanticSerializationError):
         # ninja's error is the one that is known
         return _ninja(self, request, result, temporal_response)

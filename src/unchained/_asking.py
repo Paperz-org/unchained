@@ -12,6 +12,7 @@ from functools import cache
 from typing import Any, NamedTuple
 
 from django.http import QueryDict
+from django.utils.datastructures import MultiValueDict
 from ninja import Schema
 from ninja.params.models import BodyModel, ParamModel
 from ninja.parser import Parser
@@ -219,10 +220,11 @@ _appendlist: Any = QueryDict.appendlist
 def _append(self: Any, key: Any, value: Any) -> None:
     """Django's, without what it does for bytes and for classes that change its other methods."""
     if type(key) is str and type(value) is str and type(self) is QueryDict and self._mutable:
+        lists: Any = MultiValueDict
         if key in self:
-            dict.__getitem__(self, key).append(value)
+            lists._getlist(self, key).append(value)
         else:
-            dict.__setitem__(self, key, [value])
+            lists.setlist(self, key, [value])
     else:
         _appendlist(self, key, value)
 
