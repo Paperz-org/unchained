@@ -153,8 +153,19 @@ class Encoder(NinjaJSONEncoder):
         return super().default(o)
 
 
+_encoder = Encoder()
+
+
 class Renderer(JSONRenderer):
     encoder_class = Encoder
+
+    def render(self, request: HttpRequest, data: Any, *, response_status: int) -> Any:
+        if self.json_dumps_params or self.encoder_class is not Encoder:
+            return super().render(request, data, response_status=response_status)
+        return _encoder.encode(data)  # `json.dumps` makes one each time
+
+    #: what a class that changes `render` no longer has as such
+    usual_render = render
 
 
 @cache

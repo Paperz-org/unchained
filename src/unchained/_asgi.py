@@ -5,10 +5,12 @@ Django 5.2 to 6.1 go there for each step of each middleware, and to clean the da
 connections of requests that opened none. https://code.djangoproject.com/ticket/37177
 """
 
+import asyncio
 import builtins
 import os
+import sys
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, partial
 from inspect import iscoroutine
@@ -27,6 +29,7 @@ from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.exception import response_for_exception
 from django.db import close_old_connections, connections, reset_queries
 from django.http import request as django_request
+from django.http import response as django_response
 from django.http.response import HttpResponseBase, ResponseHeaders
 from django.utils.deprecation import MiddlewareMixin
 from django.utils.functional import SimpleLazyObject, empty
@@ -48,6 +51,12 @@ def _convert_to_charset(self: Any, value: Any, charset: str, mime_encode: bool =
 
 _headers: Any = ResponseHeaders
 _headers._convert_to_charset = _convert_to_charset
+
+# Django searches the charset of a response in its content type each time it is asked
+_responses: Any = django_response
+_responses._charset_from_content_type_re = SimpleNamespace(
+    search=lru_cache(256)(_responses._charset_from_content_type_re.search)
+)
 _hosts: Any = django_request
 _hosts.split_domain_port = lru_cache(256)(django_request.split_domain_port)
 
@@ -401,6 +410,56 @@ def _build_class(body: Any, name: str, *bases: Any, **options: Any) -> Any:
     return RequestProcessed if name == "RequestProcessed" else builtins.__build_class__(body, name, *bases, **options)
 
 
+class Listening:
+    """
+    The `TaskGroup` in which Django answers while it waits for the client to leave.
+
+    Its task starts the first time the answer waits for something: nothing is noticed before, with
+    Django's too. Most small answers never do.
+    """
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.answering: Any = asyncio.current_task()
+        self.task: asyncio.Task[None] | None = None
+        self.error: BaseException | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    def create_task(self, listen: Coroutine[Any, Any, None]) -> None:
+        self.listen = listen
+        self.start = self.loop.call_soon(self._start)
+
+    def _start(self) -> None:
+        self.task = self.loop.create_task(self.listen)
+        self.task.add_done_callback(self._left)
+
+    def _left(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) and self.answering:
+            self.error = error
+            self.answering.cancel()
+
+    async def __aexit__(self, kind: object, error: BaseException | None, trace: object) -> None:
+        answering, self.answering = self.answering, None
+        if self.task:
+            self.task.cancel()
+        else:
+            self.start.cancel()
+            self.listen.close()
+        left = self.error if self.error and not answering.uncancel() else None
+        if isinstance(error, asyncio.CancelledError):
+            error = None
+            if not left:
+                return  # the server stops: that cancellation goes on
+        if (left or error) and sys.version_info >= (3, 13) and answering.cancelling():
+            # the server stops and the view went on: it comes again
+            answering.uncancel()
+            answering.cancel()
+        if left:
+            raise BaseExceptionGroup("unhandled errors in a TaskGroup", [left, *filter(None, [error])])
+
+
 _loading = RLock()
 
 
@@ -437,6 +496,8 @@ class Handler(ASGIHandler):
 
     handle = _with(
         ASGIHandler.handle,
+        # not in Django 5.2 and 6.0, which use two tasks
+        asyncio=SimpleNamespace(**{**vars(asyncio), "TaskGroup": Listening}),
         __builtins__={**vars(builtins), "__build_class__": _build_class},
         sync_to_async=_closing,
         signals=SimpleNamespace(

@@ -13,7 +13,7 @@ from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from ninja import Schema
 
-from ._reading import _columns, is_column, is_plain
+from ._reading import columns, is_column, is_plain
 from ._structs import Struct, is_struct
 
 
@@ -40,8 +40,8 @@ class _Wanted(NamedTuple):
 @cache
 def _wanted(kind: Any, model: Any) -> _Wanted | None:
     """The columns that `kind` reads."""
-    columns = _columns(model)
-    if columns is None:
+    stored = columns(model)
+    if stored is None:
         return None
     if is_struct(kind):
         import msgspec
@@ -60,7 +60,7 @@ def _wanted(kind: Any, model: Any) -> _Wanted | None:
             return None
         names[key] = key
     fields = [field.name for field in model._meta.concrete_fields if field.attname in names]
-    return _Wanted(names, None if len(fields) == len(columns) else (frozenset(fields), False))
+    return _Wanted(names, None if len(fields) == len(stored) else (frozenset(fields), False))
 
 
 def listed(response: Any) -> Any:

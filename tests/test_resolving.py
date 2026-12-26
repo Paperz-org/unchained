@@ -86,8 +86,10 @@ def answer(how: Any, asked: Any, address: str) -> Any:
 
 
 def same(patterns: Any, address: str) -> Any:
-    ours, django = (answer(how, resolver(patterns), address) for how in (_resolving._resolve, _resolving._django))
-    assert ours == django
+    asked = resolver(patterns)
+    ours, again = (answer(_resolving._resolve, asked, address) for _ in range(2))
+    django = answer(_resolving._django, resolver(patterns), address)
+    assert ours == again == django
     return ours
 
 
@@ -156,3 +158,113 @@ def test_a_resolver_of_ones_own_is_left_alone() -> None:
     patterns = [path(f"things{n}", view("thing")) for n in range(10)]
     asked: Any = Own(RegexPattern(r"^/"), SimpleNamespace(urlpatterns=patterns))  # type: ignore[arg-type]
     assert len(asked.resolve("/things9").tried) == 10
+
+
+@pytest.mark.parametrize("language", ["en", "fr"])
+def test_the_same_route_after_all_the_others(language: str) -> None:
+    """What was kept for an address is not given for another."""
+    chosen = random.Random(0)
+    with override(language):
+        for _ in range(20):
+            patterns = chosen.sample(PATTERNS, len(PATTERNS))
+            ours, django = resolver(patterns), resolver(patterns)
+            for address in chosen.choices(PATHS, k=80):
+                found, expected = (
+                    answer(how, asked, f"/{address}")
+                    for how, asked in ((_resolving._resolve, ours), (_resolving._django, django))
+                )
+                assert found == expected
+
+
+class Even:
+    regex = "[0-9]+"
+
+    def to_python(self, value: str) -> int:
+        if int(value) % 2:
+            raise ValueError
+        return int(value)
+
+    def to_url(self, value: int) -> str:
+        return str(value)
+
+
+@pytest.fixture
+def even(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from django.urls import converters
+
+    known = {**converters.get_converters(), "even": Even()}
+    monkeypatch.setattr("django.urls.resolvers.get_converters", lambda: known)
+    return [
+        path(
+            "<str:shop>/",
+            include(
+                [
+                    path("x/<int:id>", view("book"), {"extra": "route"}, name="book"),
+                    path("x/<even:id>/", view("even")),
+                    path("x/<str:id>/", view("odd")),
+                    path("same/<str:shop>", view("inner_wins")),
+                ]
+            ),
+            {"extra": "include", "other": 1},
+        ),
+        path("plain/", include([path("a", view("a")), path("<str:b>", view("b"))]), {"b": "include"}),
+    ]
+
+
+def test_the_same_parameters(even: Any) -> None:
+    addresses = ["s/x/1", "t/x/2", "s/x/2/", "s/x/3/", "s/same/t", "plain/a", "plain/c", "s/x/", "plain/x/1"]
+    for address in addresses:
+        same(even, f"/{address}")
+    assert same(even, "/s/x/1")["kwargs"] == {"shop": "s", "extra": "route", "other": 1, "id": 1}
+
+
+def test_a_match_that_is_changed_does_not_change_the_next(even: Any) -> None:
+    asked = resolver(even)
+    for _ in range(3):
+        found = asked.resolve("/s/x/1")
+        assert found.kwargs == {"shop": "s", "extra": "route", "other": 1, "id": 1}
+        assert (found.captured_kwargs, found.app_names, found.tried[-1][-1].name) == ({"id": 1}, [], "book")
+        for name in ("kwargs", "captured_kwargs", "extra_kwargs"):
+            getattr(found, name)["id"] = "changed"
+        for name in ("app_names", "namespaces", "tried"):
+            getattr(found, name).append("changed")
+
+
+def test_a_route_added_below_an_include() -> None:
+    inside = [path("a", view("a")), path("<str:any>", view("any"))]
+    asked = resolver([path("in/", include(inside)), path("out", view("out"))])
+    for _ in range(2):
+        assert asked.resolve("/in/new").func.__name__ == "any"
+    inside.insert(0, path("new", view("new")))
+    for _ in range(2):
+        assert asked.resolve("/in/new").func.__name__ == "new"
+
+
+def test_a_view_that_is_replaced() -> None:
+    route = path("in/<int:id>", view("before"))
+    asked = resolver([route])
+    for _ in range(2):
+        assert asked.resolve("/in/1").func.__name__ == "before"
+    route.callback = view("after")
+    for _ in range(2):
+        found = asked.resolve("/in/1")
+        assert (found.func.__name__, found.view_name.rpartition(".")[2]) == ("after", "after")
+
+
+def test_a_simple_route_is_found_without_django(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = resolver(PATTERNS)
+    first = [asked.resolve(address).func.__name__ for address in ("/books/1", "/v1/x/", "/")]
+    monkeypatch.setattr(_resolving, "_django", None)
+    assert [asked.resolve(address).func.__name__ for address in ("/books/2", "/v1/y/", "/")] == first
+
+
+def test_routes_that_include_themselves() -> None:
+    one: Any = SimpleNamespace(urlpatterns=[])
+    two: Any = SimpleNamespace(urlpatterns=[])
+    one.urlpatterns += [path("here/", view("one")), path("again/<int:n>/", include(one)), path("two/", include(two))]
+    two.urlpatterns += [path("there/", view("two")), path("back/", include(one))]
+    for address in (
+        *("here/", "again/1/here/", "again/1/again/2/here/", "two/there/", "two/back/two/there/"),
+        *("again/3/two/back/again/4/here/", "again/1/nowhere/", "two/back/"),
+    ):
+        same(one.urlpatterns, address)

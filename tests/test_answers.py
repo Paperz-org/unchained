@@ -6,11 +6,13 @@ import pickle
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from functools import partial
+from types import MappingProxyType
 from typing import Annotated, Any
 
 import pytest
 from django.db import models
 from django.db.models.signals import post_init, pre_init
+from django.http import HttpRequest, HttpResponse
 from django.test.utils import isolate_apps
 from ninja.renderers import JSONRenderer
 from pydantic import (
@@ -25,6 +27,7 @@ from pydantic import (
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema, Status, _answering, _reading
+from unchained.routing import Encoder, Renderer
 from unchained.testing import TestClient
 
 pytestmark = pytest.mark.django_db
@@ -612,7 +615,7 @@ def test_models_that_do_more_keep_it() -> None:
     ]
     plain = state(both(model("Usual", models.Model), (1, "a"))[0])
     for kind in kinds:
-        assert _reading._columns(kind) is None
+        assert _reading.columns(kind) is None
         made, expected = both(kind, (1, "a"))
         assert state(made) == state(expected)
         assert state(made)[1:] != plain[1:], kind
@@ -647,6 +650,120 @@ def test_inherited_columns() -> None:
         class Meta:
             app_label = "shelf"
 
-    assert _reading._columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
+    assert _reading.columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
     made, expected = both(Bar, (1, "a", 1, 3))
     assert state(made) == state(expected)
+
+
+def test_a_charset_that_changes_is_followed() -> None:
+    """Django searches it in the content type each time; it is kept for each text of it."""
+    response = HttpResponse("", content_type="application/json; charset=utf-8")
+    for charset in ("utf-8", "latin-1", "utf-8", '"latin-1"'):
+        response["Content-Type"] = f"application/json; charset={charset}"
+        response.content = "é"
+        assert response.content == "é".encode(charset.strip('"'))
+    response["Content-Type"] = "application/json"
+    assert response.charset == "utf-8"
+
+
+def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
+    class Own(Encoder):
+        def encode(self, o: Any) -> str:
+            vars(self)["asked"] = vars(self).get("asked", 0) + 1
+            return f"{vars(self)['asked']}"
+
+    class OwnRenderer(Renderer):
+        encoder_class = Own
+
+    class Indented(Renderer):
+        json_dumps_params = MappingProxyType({"indent": 1})
+
+    request = HttpRequest()
+    assert [OwnRenderer().render(request, {}, response_status=200) for _ in range(2)] == ["1", "1"]
+    assert Indented().render(request, {"a": 1}, response_status=200) == '{\n "a": 1\n}'
+    assert Renderer().render(request, {"a": "é"}, response_status=200) == json.dumps({"a": "é"})
+
+
+@pytest.fixture
+def read(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Which way each answer took."""
+    ways: list[str] = []
+    usual: Any = _answering._for
+
+    def followed(way: str, validate: Any) -> Any:
+        def validated(*asked: Any, **options: Any) -> Any:
+            ways.append(way)
+            return validate(*asked, **options)
+
+        return validated
+
+    def found(*asked: Any) -> Any:
+        if (known := usual(*asked)) is None:
+            return None
+        values, direct = known
+        row = direct.row and (followed("row", direct.row[0]), direct.row[1])
+        return values, direct._replace(validate=followed("object", direct.validate), row=row)
+
+    monkeypatch.setattr(_answering, "_for", found)
+    return ways
+
+
+def asked(schema: Any, value: Any, **options: Any) -> Any:
+    api = API(urls_namespace="read")
+    api.get("/", response=schema, **options)(lambda request: value)
+    return TestClient(api).get("/").json()
+
+
+def test_columns_alone_are_read_without_an_object(books: list[Book], read: list[str]) -> None:
+    first = Book.objects.order_by("id")[0]
+    for schema in (Native, Dated, Checked, Renamed):
+        one, [other, *_] = asked(schema, first), asked(list.__class_getitem__(schema), Book.objects.order_by("id"))
+        assert one == other
+    assert {*read} == {"row"}
+
+
+@pytest.mark.parametrize("schema", [Written, Computed, Nested])
+def test_what_needs_an_object_has_one(books: list[Book], read: list[str], schema: Any) -> None:
+    asked(schema, books[0])
+    assert read == ["object"]
+
+
+def test_a_default_is_only_left_out_of_an_object(books: list[Book], read: list[str]) -> None:
+    class Known(Schema):
+        in_print: bool = books[0].in_print
+        title: str
+
+    assert asked(Known, books[0], exclude_defaults=True) == {"title": books[0].title}
+    assert read == ["object"]
+
+
+def test_a_column_that_is_not_loaded_is_not_its_default(books: list[Book], read: list[str]) -> None:
+    class Defaults(Schema):
+        title: str = "a default"
+
+    found = asked(list[Defaults], Book.objects.defer("title").order_by("id"))
+    assert [one["title"] for one in found] == [*Book.objects.order_by("id").values_list("title", flat=True)]
+    assert read == ["row", "object"]
+
+
+@isolate_apps("tests.shelf")
+def test_a_model_or_a_schema_that_does_more_has_its_object() -> None:
+    class Asked(Author):
+        def __getattribute__(self, name: str) -> Any:
+            return super().__getattribute__(name)
+
+        class Meta:
+            app_label, proxy = "shelf", True
+
+    class Late(Schema):
+        name: str
+
+        def model_post_init(self, context: Any) -> None:
+            self.name += " late"
+
+    direct: Any = _answering._direct
+    assert direct(Author_, False, Author).row is not None
+    assert direct(Author_, False, Asked).row is None
+    assert direct(Late, False, Author).row is None
+    ada = Author.objects.create(name="ada")
+    assert asked(Late, ada) == {"name": "ada late"}
