@@ -13,6 +13,7 @@ with lent():
     from ._compiling import write_once
     from ._prefetching import prefetch_lists
     from ._reading import read_directly
+    from ._resolving import resolve_directly
     from .asyncdb import atomic, run_sync
     from .context import BaseState
     from .injection import Depends
@@ -26,6 +27,7 @@ read_directly()
 prefetch_lists()
 write_once()
 answer_directly()
+resolve_directly()
 
 if TYPE_CHECKING:
     from .app import Unchained
