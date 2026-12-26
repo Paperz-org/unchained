@@ -6,7 +6,7 @@ import pickle
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
 import pytest
 from django.db import models
@@ -675,7 +675,7 @@ def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
         encoder_class = Own
 
     class Indented(Renderer):
-        json_dumps_params = {"indent": 1}
+        json_dumps_params: ClassVar[Any] = {"indent": 1}
 
     request = HttpRequest()
     assert [OwnRenderer().render(request, {}, response_status=200) for _ in range(2)] == ["1", "1"]

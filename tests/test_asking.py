@@ -1,16 +1,26 @@
 """What a request sends, checked without ninja's detour: the same values and the same errors."""
 
 import json
+import random
+import re
 from collections.abc import Iterator
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from enum import Enum
+from inspect import Parameter, Signature
 from typing import Annotated, Any, Literal, cast
+from urllib.parse import parse_qsl
+from uuid import UUID
 
 import pytest
-from ninja.params.models import ParamModel
+from django.http import QueryDict
+from ninja.params.models import BodyModel, ParamModel
+from ninja.parser import Parser
 from ninja.schema import DjangoGetter
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tests.shelf.models import Author
-from unchained import API, File, Form, Path, Query, Router, Schema, UploadedFile, _answering, _asking
+from unchained import API, Body, File, Form, Path, Query, Router, Schema, UploadedFile, _answering, _asking
 from unchained._asking import _resolve
 from unchained.testing import TestClient
 
@@ -131,10 +141,15 @@ BODIES: dict[str, tuple[Any, list[Any]]] = {
 }
 
 
+def by_ninja(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("_validator", "_body"):
+        monkeypatch.setattr(_asking, name, lambda model: None)
+
+
 @pytest.fixture(params=["direct", "ninja"])
 def way(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     if request.param == "ninja":
-        monkeypatch.setattr("unchained._asking._validator", lambda model: None)
+        by_ninja(monkeypatch)
     return str(request.param)
 
 
@@ -169,7 +184,7 @@ def test_the_same_as_ninja(name: str, embed: bool, monkeypatch: pytest.MonkeyPat
     if name == "any" and not embed:
         return  # ninja would look for it in the query
     direct = _answers(*BODIES[name], embed=embed)
-    monkeypatch.setattr("unchained._asking._validator", lambda model: None)
+    by_ninja(monkeypatch)
     assert direct == _answers(*BODIES[name], embed=embed)
 
 
@@ -261,7 +276,7 @@ def test_a_schema_that_waits_for_another() -> None:
 @pytest.fixture
 def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """One that cannot make a validator without ninja's code."""
-    caches: list[Any] = [_asking._validator, _answering._direct]
+    caches: list[Any] = [_asking._validator, _asking._body, _answering._direct]
     monkeypatch.setattr(_asking, "_CAN_REBUILD", False)
     for one in caches:
         one.cache_clear()
@@ -279,3 +294,256 @@ def test_with_an_older_pydantic(older_pydantic: None) -> None:
         return cast("list[Tag]", [Author.objects.create(name=thing.name)])
 
     assert TestClient(api).post("/", json={"name": "Ann"}).json() == [{"name": "Ann"}]
+
+
+class Color(Enum):
+    RED = "a"
+    ONE = 1
+
+
+class Point(Schema):
+    x: int
+    y: float = 1.0
+    z: Any = None
+
+
+class Forbidding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    x: int
+
+
+class Allowing(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    x: int
+
+
+class Hooked(BaseModel):
+    x: list[Any]
+    seen: Any = None
+
+    @field_validator("x", mode="before")
+    @classmethod
+    def before(cls, x: Any) -> Any:
+        return [type(x).__name__, x]
+
+    @model_validator(mode="after")
+    def after(self) -> "Hooked":
+        self.seen = repr(self.x)
+        return self
+
+
+NUMBERS = [
+    "0",
+    "-0",
+    "1",
+    "-1",
+    "1.0",
+    "1.5",
+    "-0.0",
+    "1e3",
+    "1E3",
+    "1e400",
+    "-1e400",
+    "1e-400",
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    "nan",
+    "inf",
+    "01",
+    "+1",
+    "1.",
+    ".5",
+    "-",
+    "1e",
+    "9007199254740993",
+    "9223372036854775807",
+    "9223372036854775808",
+    "-9223372036854775809",
+    "123456789012345678901234567890",
+    "0.1",
+    "1.10",
+    "0.1234567890123456789012",
+    "3.0000000000000001",
+    "1700000000",
+    "1700000000000",
+    "1700000000.123456",
+    "2.5e-324",
+    "1.7976931348623157e308",
+    "1.7976931348623159e308",
+    "86399",
+    "86400",
+]
+TEXTS = re.split(
+    r"\|\s+\|",
+    r"""
+|| ||" "| |"a"| |"1"| |" 1 "| |"1.0"| |"1_000"| |"true"| |"on"| |"nan"| |"Infinity"| |"2026-01-02"| |"2026-01-02T03:04:05"|
+|"2026-01-02T03:04:05Z"| |"2026-01-02 03:04:05.123456789+02:00"| |"03:04"| |"P1DT2H"| |"1 day"| |"\u00e9"| |"é"|
+|"12345678-1234-5678-1234-567812345678"| |"\ud800"| |"\ud83d\ude00"| |"\u0000"| |"\x"| |"\/"| |"1700000000"| |""|
+|null| |true| |false| |True| |[]| |[1]| |[1,]| |[1 2]| |["a","b"]| |[[1]]| |{}| |{"a":1}| |{"a":1,"a":2}| |{"x":1}|
+|{"x":1,"x":2}| |{"x":1,"z":{"k":1,"j":2,"k":3}}| |{"x":"1","y":2}| |{"x":1,"w":3}| |{"1":1}| |{"a":1,}| |{a:1}|
+|{"x":[1,{"b":2.0}]}| |{"x":[1],"w":[1,1]}| |'a'| |1 2| |[1]x|
+""".strip().strip("|"),
+)
+#: a number of the usual kind is wrong here: too long, too large
+LONG = [
+    "1" * 309,
+    "1" * 4299,
+    "1" * 4301,
+    "[" * 150 + "]" * 150,
+    "[" * 250 + "]" * 250,
+    '"a\nb"',
+    '"a\tb"',
+    "\t1\n",
+    "\x0b1",
+]
+RAW = [text.encode() for text in [*NUMBERS, *TEXTS, *LONG]] + [
+    *(b"\xef\xbb\xbf1", b"\xff", b'"\xff"', b"1\x00", b"\x00", b"\xc2\xa01"),
+    *("1".encode("utf-16"), '"a"'.encode("utf-16-le"), '"a"'.encode("utf-32")),
+]
+READ: dict[str, tuple[Any, bool]] = {
+    **{kind.__name__: (kind, True) for kind in (str, int, float, bool, bytes, datetime, date, time, timedelta, UUID)},
+    **{kind.__name__: (kind, True) for kind in (Color, Point, Forbidding, Allowing, Hooked)},
+    "any": (Any, True),
+    "nullable": (int | None, True),
+    "list": (list[int], True),
+    "points": (list[Point], True),
+    "tuple": (tuple[int, ...], True),
+    "set": (set[int], True),
+    "dict": (dict[str, Any], True),
+    "dict of numbers": (dict[int, int], True),
+    "literal": (Literal[1, "a", True], True),
+    "limits": (Annotated[float, Field(ge=0, lt=1000)], True),
+    "short": (Annotated[str, Field(max_length=2, pattern="^[a-z]*$")], True),
+    "decimal": (Decimal, False),
+    "union": (int | str, False),
+    "strict": (Annotated[int, Field(strict=True)], False),
+}
+
+
+@pytest.mark.parametrize("embed", [False, True], ids=["alone", "with another"])
+@pytest.mark.parametrize("name", READ)
+def test_a_body_is_read_as_json_does(name: str, embed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    kind, is_direct = READ[name]
+    api = API(urls_namespace="reading")
+    other = {"other": Annotated[int, Body()]} if embed else {}
+
+    def view(**sent: Any) -> str:
+        return repr(sent)
+
+    vars(view)["__signature__"] = Signature(
+        [
+            Parameter(one, Parameter.KEYWORD_ONLY, annotation=annotation)
+            for one, annotation in {"sent": Annotated[kind, Body()], **other}.items()
+        ],
+        return_annotation=str,
+    )
+    api.post("/")(view)
+    client: Any = TestClient(api)
+    bodies = [b'{"other": 1, "sent": ' + raw + b"}" for raw in RAW] if embed else RAW
+    read: list[Any] = []
+    usual = _asking._read
+    monkeypatch.setattr(_asking, "_read", lambda *asked: read.append(usual(*asked)) or read[-1])
+
+    def answers() -> list[Any]:
+        found = [client.post("/", data=body, content_type="application/json") for body in bodies]
+        return [(one.status_code, one.json()) for one in found]
+
+    direct = answers()
+    assert any(one is not None for one in read) is is_direct
+    by_ninja(monkeypatch)
+    assert direct == answers()
+
+
+def test_random_numbers_are_the_same() -> None:
+    chance = random.Random(1)
+
+    class Sent(BodyModel):
+        many: list[float]
+        some: Any
+
+    how: Any = _asking._body(Sent)
+    for _ in range(200):
+        texts = [
+            f"{chance.choice(['', '-'])}{chance.randint(0, 10 ** chance.randint(0, 20))}"
+            f".{chance.randint(0, 10 ** chance.randint(1, 22))}e{chance.randint(-330, 280)}"
+            for _ in range(50)
+        ]
+        text = f"[{', '.join(texts)}]"
+        read = how.read(f'{{"many": {text}, "some": {text}}}'.encode())
+        assert repr(read.many) == repr(read.some) == repr(json.loads(text))
+
+
+def test_a_parser_of_ones_own_reads_the_body() -> None:
+    class Own(Parser):
+        def parse_body(self, request: Any) -> Any:
+            return {"name": "own"}
+
+    def view(tag: Tag) -> str:
+        return tag.name
+
+    for parser, expected in ((Own(), "own"), (Parser(), "sent")):
+        api = API(urls_namespace="own", parser=parser)
+        api.post("/")(view)
+        assert TestClient(api).post("/", json={"name": "sent"}).json() == expected
+
+
+def test_what_json_would_change_is_not_read_directly() -> None:
+    options: list[Any] = [{"strict": True}, {"coerce_numbers_to_str": True}, {"val_json_bytes": "base64"}]
+    for option in options:
+
+        class Sent(BodyModel):
+            model_config = option
+            name: str
+
+        assert _asking._body(Sent) is None
+
+    class Usual(BodyModel):
+        name: str
+
+    assert _asking._body(Usual) is not None
+
+    class Informed(BodyModel):
+        name: str
+
+        @field_validator("name")
+        @classmethod
+        def check(cls, name: str, info: Any) -> str:
+            return f"{name} {info.mode}"
+
+    assert _asking._body(Informed) is None
+
+
+def test_query_parameters_are_added_as_django_does() -> None:
+    class Own(QueryDict):
+        def setlistdefault(self, key: Any, default_list: Any = None) -> Any:
+            return super().setlistdefault(f"own {key}", default_list)
+
+    for kind, asked in ((QueryDict, "a=1&b=2&a=&c=%C3%A9"), (Own, "a=1"), (QueryDict, "")):
+        ours = kind(asked, mutable=True)
+        django = kind("", mutable=True)
+        for key, value in parse_qsl(asked, keep_blank_values=True):
+            _asking._appendlist(django, key, value)
+        assert (type(ours), dict(ours.lists())) == (type(django), dict(django.lists()))
+    ours = QueryDict("a=1", mutable=True)
+    ours.appendlist(b"a", b"2")
+    assert ours.getlist("a") == ["1", "2"]
+    with pytest.raises(AttributeError, match="immutable"):
+        QueryDict("a=1").appendlist("a", "2")
+
+
+def test_parameters_that_are_not_sent() -> None:
+    api = API(urls_namespace="sent")
+
+    @api.get("/{id}")
+    def view(id: int, q: str, limit: int = 10, tags: Annotated[list[str], Query()] = [], more: str | None = "x") -> Any:  # noqa: B006
+        return [id, q, limit, tags, more]
+
+    client: Any = TestClient(api)
+    assert client.get("/1?q=a").json() == [1, "a", 10, [], "x"]
+    assert client.get("/1?q=&limit=2&tags=a&tags=b&more=&other=1").json() == [1, "", 2, ["a", "b"], ""]
+    assert [error["loc"] for error in client.get("/x?limit=a").json()["detail"]] == [
+        ["path", "id"],
+        ["query", "q"],
+        ["query", "limit"],
+    ]

@@ -3,13 +3,18 @@ What a request sends, checked by pydantic in one go.
 
 ninja wraps each object in Python code that is there to read models of Django. JSON, a query or
 a form has none: pydantic gets the same schema without it.
+
+It also reads a JSON body by itself, where that gives what `json` then pydantic give. Anything it
+refuses is read again in the usual way, which says why.
 """
 
 from functools import cache
-from typing import Any
+from typing import Any, NamedTuple
 
+from django.http import QueryDict
 from ninja import Schema
-from ninja.params.models import ParamModel
+from ninja.params.models import BodyModel, ParamModel
+from ninja.parser import Parser
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator
 
@@ -85,11 +90,120 @@ def _validator(model: Any) -> Any:
     return validator(direct.core)
 
 
+#: What pydantic reads alike in JSON and in what `json` makes of it. Not a union, which may choose another way
+_ALIKE = {
+    *("any", "bool", "bytes", "date", "datetime", "enum", "float", "int", "literal", "none", "str", "time"),
+    *("timedelta", "uuid", "default", "definition-ref", "definitions", "dict", "frozenset", "list", "model"),
+    *("model-field", "model-fields", "nullable", "set", "tuple", "function-before", "function-after"),
+    "function-wrap",
+}
+
+
+#: Options that count more, or in another way, in JSON
+_CHANGES = {"strict", "coerce_numbers_to_str", "val_json_bytes"}
+
+
+def _in_json(node: Any) -> Any:
+    """The same schema for JSON, or None when a part of it might be read in another way."""
+    kind, function = node["type"], node.get("function")
+    if (
+        kind not in _ALIKE
+        or node.get("strict")  # a date is then a text in JSON, and never one otherwise
+        or node.get("coerce_numbers_to_str")
+        or node.get("custom_init")
+        or any((node.get("config") or {}).get(option) for option in _CHANGES)
+        or (function and function["type"] != "no-info")  # it can tell whether it is JSON
+        or not isinstance(node.get("validation_alias"), str | None)
+    ):
+        return None
+    found = {**node}
+    if kind == "float":
+        found["allow_inf_nan"] = False  # what is too large is an error for `json`'s integers only
+    for name in _INSIDE & node.keys():
+        many = isinstance(node[name], list | tuple)
+        inside = [_in_json(one) for one in (node[name] if many else [node[name]])]
+        if None in inside:
+            return None
+        found[name] = inside if many else inside[0]
+    if "fields" in node:
+        found["fields"] = {name: _in_json(field) for name, field in node["fields"].items()}
+        if None in found["fields"].values():
+            return None
+    return found
+
+
+class _Body(NamedTuple):
+    read: Any
+    #: that of the only parameter, which is the whole body
+    name: str | None
+
+
+@cache
+def _body(model: Any) -> _Body | None:
+    """How to read a body without `json`."""
+    usual: Any = BodyModel
+    if (
+        not (issubclass(model, BodyModel) and model.__pydantic_complete__ and _CAN_REBUILD)
+        or model.get_request_data.__func__ is not usual.get_request_data.__func__
+        or getattr(model, "__ninja_flatten_map__", None)
+        or (core := _in_json(_Direct(model.__pydantic_core_schema__).core)) is None
+    ):
+        return None
+    if name := getattr(model, "__read_from_single_attr__", None):
+        inner, definitions = core, None
+        if core["type"] == "definitions":
+            inner, definitions = core["schema"], core["definitions"]
+        if inner["type"] != "model" or inner["schema"]["type"] != "model-fields":
+            return None
+        field = inner["schema"]["fields"].get(name)
+        if not field or field.get("validation_alias"):
+            return None
+        core, config = field["schema"], inner.get("config")
+        if definitions:
+            core = {"type": "definitions", "schema": core, "definitions": definitions}
+    else:
+        config = None
+    make: Any = SchemaValidator
+    return _Body(make(core, config, _use_prebuilt=False).validate_json, name)
+
+
+_parse_body: Any = Parser.parse_body
+
+
+def _read(cls: Any, request: Any, api: Any) -> Any:
+    """The parameters in a JSON body, or None to read it in the usual way."""
+    how = _body(cls)
+    if how is None or getattr(api.parser.parse_body, "__func__", None) is not _parse_body or not request.body:
+        return None
+    try:
+        value = how.read(request.body, context={"request": request})
+    except ValidationError:
+        return None
+    return {how.name: value} if how.name else value
+
+
+_map_data_paths: Any = ParamModel._map_data_paths
+
+
+@cache
+def _flat(cls: Any) -> dict[str, str] | None:
+    """The names of parameters that are not in a schema."""
+    paths = getattr(cls, "__ninja_flatten_map__", None)
+    if not paths or cls._map_data_paths.__func__ is not _map_data_paths.__func__ or max(map(len, paths.values())) > 1:
+        return None
+    return {key: path[0] for key, path in paths.items()}
+
+
 def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
+    if (read := _read(cls, request, api)) is not None:
+        return read
     data = cls.get_request_data(request, api, path_params)
     if data is None:
         return cls()
-    data = cls._map_data_paths(data)
+    if names := _flat(cls):
+        data = {name: value for key, name in names.items() if (value := data.get(key)) is not None}
+    else:
+        data = cls._map_data_paths(data)
     context = {"request": request}
     if validate := _validator(cls):
         try:
@@ -99,6 +213,22 @@ def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
     return cls.model_validate(data, context=context)
 
 
+_appendlist: Any = QueryDict.appendlist
+
+
+def _append(self: Any, key: Any, value: Any) -> None:
+    """Django's, without what it does for bytes and for classes that change its other methods."""
+    if type(key) is str and type(value) is str and type(self) is QueryDict and self._mutable:
+        if key in self:
+            dict.__getitem__(self, key).append(value)
+        else:
+            dict.__setitem__(self, key, [value])
+    else:
+        _appendlist(self, key, value)
+
+
 def ask_directly() -> None:
+    query: Any = QueryDict
+    query.appendlist = _append
     model: Any = ParamModel
     model.resolve = classmethod(_resolve)
