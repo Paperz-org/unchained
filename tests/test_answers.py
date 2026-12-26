@@ -11,6 +11,7 @@ from typing import Annotated, Any
 import pytest
 from django.db import models
 from django.db.models.signals import post_init, pre_init
+from django.http import HttpRequest, HttpResponse
 from django.test.utils import isolate_apps
 from ninja.renderers import JSONRenderer
 from pydantic import (
@@ -25,6 +26,7 @@ from pydantic import (
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema, Status, _answering, _reading
+from unchained.routing import Encoder, Renderer
 from unchained.testing import TestClient
 
 pytestmark = pytest.mark.django_db
@@ -650,3 +652,32 @@ def test_inherited_columns() -> None:
     assert _reading._columns(Bar) == ["id", "name", "place_ptr_id", "beers"]
     made, expected = both(Bar, (1, "a", 1, 3))
     assert state(made) == state(expected)
+
+
+def test_a_charset_that_changes_is_followed() -> None:
+    """Django searches it in the content type each time; it is kept for each text of it."""
+    response = HttpResponse("", content_type="application/json; charset=utf-8")
+    for charset in ("utf-8", "latin-1", "utf-8", '"latin-1"'):
+        response["Content-Type"] = f"application/json; charset={charset}"
+        response.content = "é"
+        assert response.content == "é".encode(charset.strip('"'))
+    response["Content-Type"] = "application/json"
+    assert response.charset == "utf-8"
+
+
+def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
+    class Own(Encoder):
+        def encode(self, o: Any) -> str:
+            vars(self)["asked"] = vars(self).get("asked", 0) + 1
+            return f"{vars(self)['asked']}"
+
+    class OwnRenderer(Renderer):
+        encoder_class = Own
+
+    class Indented(Renderer):
+        json_dumps_params = {"indent": 1}
+
+    request = HttpRequest()
+    assert [OwnRenderer().render(request, {}, response_status=200) for _ in range(2)] == ["1", "1"]
+    assert Indented().render(request, {"a": 1}, response_status=200) == '{\n "a": 1\n}'
+    assert Renderer().render(request, {"a": "é"}, response_status=200) == json.dumps({"a": "é"})

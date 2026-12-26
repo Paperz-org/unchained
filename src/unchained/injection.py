@@ -8,7 +8,7 @@ parses, validates and documents all of it, then the dependencies are called with
 
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cache, wraps
 from inspect import Parameter
@@ -194,13 +194,12 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
-async def _aread(result: Any) -> None:
-    """Read the lists that a view returns: ninja would do it where Django forbids it."""
+def _unread(result: Any) -> list[Any]:
+    """The lists that a view returns, to be read: ninja would do it where Django forbids it."""
     if isinstance(result, Status):
         result = result.value
-    for found in result.values() if type(result) is dict else (result,):
-        if isinstance(found, QuerySet | RawQuerySet):
-            await run_sync(bool, found)
+    every = result.values() if type(result) is dict else (result,)
+    return [found for found in every if isinstance(found, (QuerySet, RawQuerySet))]
 
 
 def injectable(view: Call, is_paginated: bool = False) -> Call:
@@ -238,14 +237,19 @@ def injectable(view: Call, is_paginated: bool = False) -> Call:
         wrapper = stream
     elif any(map(_is_async, _tree(view))):
 
+        async def answered(arguments: dict[str, Any]) -> Any:
+            result = await _acall(view, arguments)
+            if not is_paginated:  # else only a page is read
+                for found in _unread(result):
+                    await run_sync(bool, found)
+            return result
+
         async def aanswer(request: HttpRequest, **values: Any) -> Any:
             asked = _Asked(view, request, values)
-            async with AsyncExitStack() if injected else nullcontext() as stack:
-                arguments = await asked.aarguments(view, stack) if stack else asked.given(_needs(view))
-                result = await _acall(view, arguments)
-                if not is_paginated:  # only a page would be read
-                    await _aread(result)
-                return result
+            if not injected:
+                return await answered(asked.given(_needs(view)))
+            async with AsyncExitStack() as stack:
+                return await answered(await asked.aarguments(view, stack))
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = aanswer

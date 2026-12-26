@@ -29,6 +29,7 @@ from django.core.handlers.asgi import ASGIHandler
 from django.core.handlers.exception import response_for_exception
 from django.db import close_old_connections, connections, reset_queries
 from django.http import request as django_request
+from django.http import response as django_response
 from django.http.response import HttpResponseBase, ResponseHeaders
 from django.utils.deprecation import MiddlewareMixin
 from django.utils.functional import SimpleLazyObject, empty
@@ -50,6 +51,12 @@ def _convert_to_charset(self: Any, value: Any, charset: str, mime_encode: bool =
 
 _headers: Any = ResponseHeaders
 _headers._convert_to_charset = _convert_to_charset
+
+# Django searches the charset of a response in its content type each time it is asked
+_responses: Any = django_response
+_responses._charset_from_content_type_re = SimpleNamespace(
+    search=lru_cache(256)(_responses._charset_from_content_type_re.search)
+)
 _hosts: Any = django_request
 _hosts.split_domain_port = lru_cache(256)(django_request.split_domain_port)
 

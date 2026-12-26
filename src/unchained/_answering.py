@@ -181,7 +181,7 @@ def _is_usual(api: Any, renderer: Any) -> bool:
     encoder = getattr(renderer, "encoder_class", object)
     return (
         api.create_response is NinjaAPI.create_response
-        and renderer.render is JSONRenderer.render
+        and renderer.render in (JSONRenderer.render, getattr(renderer, "usual_render", None))
         and all(
             getattr(encoder, name) is getattr(json.JSONEncoder, name) for name in ("__init__", "encode", "iterencode")
         )
