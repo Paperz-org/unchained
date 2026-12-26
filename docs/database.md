@@ -70,6 +70,28 @@ $ curl localhost:8000/api/books
 `asyncio.gather` for instance, are part of the transaction, and their queries run one after the other. Outside of
 it, each query has its own connection, so those of a `gather` run at the same time.
 
+## Lists
+
+Return the query, not a list of it:
+
+```python
+class ArticleOut(Schema):
+    id: int
+    title: str
+
+
+@app.get("/articles")
+async def articles() -> list[ArticleOut]:
+    return Article.objects.order_by("-published")[:20]
+```
+
+When the schema only has columns of the model, the database is asked for those columns alone, and the answer is
+made from its rows, without objects of the model. A long text that the schema leaves out is never read.
+
+The objects are still made when they matter: a schema with relations or `resolve_` methods, a file, a queryset
+with `prefetch_related`, `only`, `annotate` or `distinct`, a page of `@paginate`, a queryset or a model that
+changes how objects are loaded, or a listener of `pre_init` or `post_init`.
+
 ## Sync code that uses the ORM
 
 `run_sync` calls sync code from an async view, without a thread:
@@ -121,3 +143,6 @@ whole process: a query that is not the first of its transaction, with `cached st
 
 `unchained.asyncdb` works in any Django project: add it to `INSTALLED_APPS`, set the `ENGINE` to
 `unchained.asyncdb.postgresql` or `unchained.asyncdb.mysql`, and import `atomic` and `run_sync` from it.
+
+It is a part of unchained for now, so importing it also loads what unchained changes in Django: the route is found
+in one step, and the SQL of a query already seen is not written again.
