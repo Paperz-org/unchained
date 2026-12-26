@@ -59,6 +59,9 @@ class _Written(NamedTuple):
     made: dict[str, Any]
     #: `WHERE active` has no parameter for the `True` of `active=True`
     has_booleans: bool
+    #: the tables that Django adds to the query while it writes: those of the order, of `select_related`...
+    tables: dict[str, Any]
+    has_base: bool
     #: the key has their `id`, which nothing else must get
     kept: list[Any]
 
@@ -95,7 +98,7 @@ class _Reader:
             self.id(query.model),
             (query.low_mark, query.high_mark, query.distinct, query.distinct_fields, query.max_depth),
             (query.default_cols, query.default_ordering, query.standard_ordering, query.alias_cols, query.alias_prefix),
-            tuple([self.table(alias, table) for alias, table in query.alias_map.items() if refcounts[alias]]),
+            tuple([(self.table(alias, table), refcounts[alias] > 0) for alias, table in query.alias_map.items()]),
             self.where(query.where),
             tuple(map(self.column, query.select)),
             query.values_select,
@@ -174,6 +177,15 @@ def _texts(names: Iterable[Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _add_tables(query: Any, written: _Written) -> None:
+    for alias, table in written.tables.items():
+        query.alias_map[alias] = table
+        query.alias_refcount[alias] = 0
+        query.table_map.setdefault(table.table_name, []).append(alias)
+    if written.has_base:
+        query.base_table  # noqa: B018 - it is kept once read
+
+
 def _write(self: Any, with_limits: bool = True, with_col_aliases: bool = False) -> Any:
     if not with_limits or with_col_aliases or type(self.query) is not Query:
         return _django(self, with_limits, with_col_aliases)
@@ -188,12 +200,22 @@ def _write(self: Any, with_limits: bool = True, with_col_aliases: bool = False) 
     if written is not ...:
         vars(self).update(written.made)
         self.where, self.having, self.qualify = self.query.where, None, None
+        _add_tables(self.query, written)
         return written.sql, reader.all_params(written.has_booleans)
+    before = {*self.query.alias_map}
     sql, params = _django(self)
+    tables = {alias: table for alias, table in self.query.alias_map.items() if alias not in before}
     new = None
     for has_booleans in (True, False):
         if _same(params, reader.all_params(has_booleans)):
-            new = _Written(sql, {name: getattr(self, name) for name in _MADE}, has_booleans, reader.kept)
+            new = _Written(
+                sql,
+                {name: getattr(self, name) for name in _MADE},
+                has_booleans,
+                tables,
+                "base_table" in vars(self.query),
+                reader.kept,
+            )
             break
     with _writing:
         if len(_written) >= MOST:

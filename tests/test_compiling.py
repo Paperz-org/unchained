@@ -24,14 +24,24 @@ def nothing_written(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]
     yield written
 
 
-def text(query: Any, how: Any = None) -> Any:
+def left(query: Any) -> Any:
+    """What the query holds after it was written: Django adds the tables it met."""
+    held = {
+        name: value for name, value in vars(query).items() if name not in ("where", "alias_map", "combined_queries")
+    }
+    return held, [(alias, type(table), table.table_name) for alias, table in query.alias_map.items()]
+
+
+def text(asked: Any, how: Any = None) -> Any:
+    query = asked.all()  # `asked` stays as it is
     compiler = query.query.get_compiler("default")
     try:
         sql, params = (how or _compiling._write)(compiler)
     except Exception as error:  # noqa: BLE001 - the same error is expected
         return type(error), str(error)
     made = [(repr(column), written, alias) for column, written, alias in compiler.select]
-    return sql, params, [type(one) for one in params], made, compiler.col_count, compiler.has_extra_select
+    held = left(query.query)
+    return sql, params, [type(one) for one in params], made, compiler.col_count, compiler.has_extra_select, held
 
 
 BOOK = Book(id=uuid.UUID(int=1))
