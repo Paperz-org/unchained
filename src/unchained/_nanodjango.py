@@ -97,6 +97,20 @@ class Django(nanodjango.Django):
         # one server for all: the views never change it
         return True
 
+    def serve(self, host=None, username=None, password=None):
+        import uvicorn
+
+        self._prepare(is_prod=True)
+        host, port = self._prestart(host, username=username, password=password)
+        uvicorn.run(
+            f"{self.app_name}:{self.instance_name}",
+            host=host,
+            port=port,
+            interface="asgi3",
+            # uvicorn's 5 seconds count the start of a process too: a slow machine killed each one before its end
+            timeout_worker_healthcheck=30,
+        )
+
     def _handler(self, handler):
         """Django's handler, answering with the urls of this app."""
         if self is not Django._first:

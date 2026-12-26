@@ -3044,7 +3044,7 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1,<2.2" },
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "unchained", extras = ["postgresql"], marker = "extra == 'asyncpg'" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.34.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.37.0" },
 ]
 provides-extras = ["postgresql", "asyncpg", "mysql", "msgspec"]
 

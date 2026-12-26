@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.servers import UNCHAINED, ok, probe, run, serving, write
+from tests.servers import STUCK, UNCHAINED, ok, probe, run, serving, write
 
 
 def test_the_import_order_nobody_has_to_know_about(tmp_path: Path) -> None:
@@ -280,6 +280,23 @@ def test_pytest_with_a_single_file(tmp_path: Path) -> None:
     assert "1 passed" in ok("pytest", "-q", "-p", "no:cacheprovider", cwd=tmp_path)
 
 
+def test_a_process_slow_to_start_is_left_the_time(tmp_path: Path) -> None:
+    write(tmp_path, "from unchained import Unchained\n\napp = Unchained(ALLOWED_HOSTS=['*'])")
+    # what a small machine does: uvicorn alone takes a process for dead after 5 seconds, and starts it again forever
+    slow = """
+        import sys
+        import time
+
+        if "--multiprocessing-fork" in sys.orig_argv:
+            time.sleep(7)
+        """
+    write(tmp_path / "slow", slow, "sitecustomize.py")
+    extra = {"WEB_CONCURRENCY": "2", "PYTHONPATH": str(tmp_path / "slow")}
+    with serving(UNCHAINED, "serve", "127.0.0.1:PORT", cwd=tmp_path, **extra):
+        [log] = tmp_path.glob("server-*.log")
+        assert "died" not in log.read_text()
+
+
 @pytest.mark.parametrize("kind", ["def", "async def"])
 def test_production_has_one_server_whatever_the_views(tmp_path: Path, kind: str) -> None:
     source = f"""
@@ -297,7 +314,7 @@ def test_production_has_one_server_whatever_the_views(tmp_path: Path, kind: str)
         found = client.get("/api/pid")
         assert found.headers["server"] == "uvicorn"
         [log] = tmp_path.glob("server-*.log")
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + STUCK
         while log.read_text().count("Application startup complete") < 2:  # one for each process
             assert time.monotonic() < deadline, log.read_text()
             time.sleep(0.01)

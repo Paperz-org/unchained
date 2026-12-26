@@ -96,7 +96,8 @@ def serving(*command: str, cwd: Path, **extra: str) -> Iterator[httpx.Client]:
             deadline = time.monotonic() + STUCK
             while True:
                 try:
-                    client.get("/")
+                    # short attempts: macOS tries one again after up to 32 seconds, when nothing listens yet
+                    client.get("/", timeout=httpx.Timeout(STUCK, connect=1))
                     break
                 except httpx.TransportError:
                     assert server.poll() is None and time.monotonic() < deadline, log.read_text()
