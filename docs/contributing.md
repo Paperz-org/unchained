@@ -28,5 +28,8 @@ the larger example in development and in production.
 POSTGRESQL=postgres@127.0.0.1:5432 MYSQL=root@127.0.0.1:3306 uv run pytest tests/test_asyncdb.py
 ```
 
+It runs PostgreSQL with each driver, asyncpg only if it is installed. `PGBOUNCER=host:port`, in transaction mode in
+front of the same server, adds the tests of a pooler.
+
 `app.py` uses private parts of nanodjango, which is why its minor version is pinned. `asyncdb` builds on the
 adapters of SQLAlchemy for async drivers, pinned for the same reason.

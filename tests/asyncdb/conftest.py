@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from importlib.util import find_spec
 from typing import Any
 
 import django
@@ -28,7 +29,7 @@ def pytest_configure() -> None:
     if name != "sqlite3":
         database["OPTIONS"] = {"pool": {"max_size": 5, "timeout": 5}}
     if name == "postgresql":
-        database["OPTIONS"]["driver"] = os.environ.get("DRIVER", "asyncpg")
+        database["OPTIONS"]["driver"] = os.environ.get("DRIVER") or ("asyncpg" if find_spec("asyncpg") else "psycopg")
     other = {**database, "TEST": {"NAME": f"{database['TEST']['NAME']}_other"}, "CONN_HEALTH_CHECKS": True}
     if name == "postgresql":
         other["OPTIONS"] = {**OTHER_OPTIONS, **database["OPTIONS"]}

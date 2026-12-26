@@ -5,10 +5,12 @@ import os
 import threading
 from collections.abc import Iterator
 from contextlib import closing, suppress
+from importlib import import_module
 from typing import Any
 
 import pytest
 from asgiref.sync import async_to_sync, sync_to_async
+from django.conf import settings
 from django.contrib.auth.models import Group, Permission, User
 from django.core.exceptions import ImproperlyConfigured, SynchronousOnlyOperation
 from django.db import IntegrityError, connection, connections, transaction
@@ -19,7 +21,7 @@ from django.utils.connection import ConnectionDoesNotExist
 from unchained.asyncdb import atomic, run_sync
 
 ENGINE = os.environ["DATABASE"]
-DRIVER = os.environ.get("DRIVER", "asyncpg")
+DRIVER = settings.DATABASES["default"].get("OPTIONS", {}).get("driver")
 HAS_DRIVER = ENGINE != "sqlite3"
 SLEEP = {"postgresql": "(select pg_sleep({})) is not null", "mysql": "sleep({}) = 0"}.get(ENGINE, "")
 needs_driver = pytest.mark.skipif(not HAS_DRIVER, reason="SQLite does not wait")
@@ -502,11 +504,10 @@ async def test_connections_are_closed_at_the_end_of_the_loop() -> None:
 
 @only_postgresql
 async def test_a_reading_that_stops_with_the_loop_leaves_nothing_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncpg
     from psycopg import AsyncConnection
 
     opened: list[Any] = []
-    module: Any = asyncpg if DRIVER == "asyncpg" else AsyncConnection
+    module: Any = import_module("asyncpg") if DRIVER == "asyncpg" else AsyncConnection
     connect = module.connect
 
     async def noted(*args: Any, **options: Any) -> Any:

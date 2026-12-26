@@ -36,10 +36,15 @@ def server(engine: str) -> dict[str, str]:
     return {engine.upper(): os.environ[engine.upper()]}
 
 
-@pytest.mark.parametrize("engine", ["postgresql", "mysql", "sqlite3"])
-def test_with_each_engine(engine: str) -> None:
+@pytest.mark.parametrize(
+    ("engine", "driver"),
+    [("postgresql", "asyncpg"), ("postgresql", "psycopg"), ("mysql", "aiomysql"), ("sqlite3", "none")],
+)
+def test_with_each_engine(engine: str, driver: str) -> None:
+    if driver == "asyncpg":
+        pytest.importorskip("asyncpg")
     options = ("-p", "no:django", "-p", "no:xdist", "-o", "addopts=", "-q")
-    ok("python", "-m", "pytest", *options, "tests/asyncdb", cwd=ROOT, DATABASE=engine, **server(engine))
+    ok("python", "-m", "pytest", *options, "tests/asyncdb", cwd=ROOT, DATABASE=engine, DRIVER=driver, **server(engine))
 
 
 def test_it_needs_nothing_of_unchained(tmp_path: Path) -> None:

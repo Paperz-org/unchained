@@ -5,6 +5,7 @@ without a thread, when the database has an async driver:
 
 | Database | Install | Driver |
 | --- | --- | --- |
+| PostgreSQL | `unchained[asyncpg]` | asyncpg, the fastest |
 | PostgreSQL | `unchained[postgresql]` | psycopg 3 |
 | MySQL, MariaDB | `unchained[mysql]` | aiomysql |
 | SQLite, Oracle, others | | none: Django's threads, with the same code |
@@ -97,6 +98,24 @@ Each process has a pool for async code. Sync views have Django's connections, on
 
 `CONN_HEALTH_CHECKS=True` checks a connection each time it is used. Without it, the first query after a restart
 of the database fails, and the next ones get a new connection.
+
+## PostgreSQL drivers
+
+With `unchained[asyncpg]`, async code uses asyncpg. Sync code always uses psycopg. Values, errors and the
+rest are the same: types that asyncpg does not read as psycopg does go through psycopg.
+
+psycopg is used in async code too when:
+
+- `OPTIONS` has something asyncpg does not have, such as `service` or `keepalives`;
+- `DISABLE_SERVER_SIDE_CURSORS=True` or `OPTIONS={"prepare_threshold": None}`, which are for poolers like
+  PgBouncer in transaction mode: they may give each query another connection, without the statements that
+  asyncpg has prepared.
+
+`OPTIONS={"driver": "psycopg"}` or `"asyncpg"` chooses. With a pooler, `"asyncpg"` keeps nothing prepared, and a
+query outside a transaction takes two more trips to the server.
+
+When a table changes while the server runs, asyncpg prepares its queries again. One case fails, once for the
+whole process: a query that is not the first of its transaction, with `cached statement plan is invalid`.
 
 ## Without unchained
 

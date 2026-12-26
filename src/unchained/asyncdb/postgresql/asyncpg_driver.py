@@ -10,7 +10,7 @@ is made for it. SQL written by hand is not, as in `interval %s`: psycopg writes 
 """
 
 import re
-from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from functools import lru_cache
@@ -18,7 +18,7 @@ from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Self
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 from django.db.backends.postgresql import base
@@ -38,9 +38,21 @@ asyncpg: Any = import_module("asyncpg")  # without types, and optional
 
 #: What both drivers read alike, and what this one writes from an object of Python.
 _OBJECTS = {
-    16: "bool", 17: "bytea", 18: '"char"', 20: "int8", 21: "int2", 23: "int4", 26: "oid", 701: "float8", 1082: "date",
-    1083: "time", 1114: "timestamp", 1184: "timestamptz", 1186: "interval", 2950: "uuid",
-}  # fmt: skip
+    16: "bool",
+    17: "bytea",
+    18: '"char"',
+    20: "int8",
+    21: "int2",
+    23: "int4",
+    26: "oid",
+    701: "float8",
+    1082: "date",
+    1083: "time",
+    1114: "timestamp",
+    1184: "timestamptz",
+    1186: "interval",
+    2950: "uuid",
+}
 _TEXTS = {19, 25, 1042, 1043, 3802}  # name, text, char, varchar, jsonb
 _NATIVE = {*_OBJECTS, *_TEXTS} - {18}
 _TIMESTAMPTZ = 1184
@@ -77,13 +89,15 @@ _FIELDS = {
 def _error(error: BaseException) -> psycopg.Error:
     """That of psycopg, with its `sqlstate` and `diag`."""
     state = getattr(error, "sqlstate", None)
-    if isinstance(error, asyncpg.PostgresError) and state and type(error) is not asyncpg.PostgresError:
+    if isinstance(error, asyncpg.PostgresError) and state:
         found = {field: getattr(error, name, None) for name, field in _FIELDS.items()}
         info = {field: None if value is None else str(value).encode() for field, value in found.items()}
         lines = [str(error.args[0])]
         for title, name in (("DETAIL", "detail"), ("HINT", "hint"), ("CONTEXT", "context")):
             if value := getattr(error, name, None):
                 lines.append(f"{title}:  {value}")
+        if isinstance(error, asyncpg.InvalidSQLStatementNameError):
+            lines.append("HINT:  With a pooler like PgBouncer, set DISABLE_SERVER_SIDE_CURSORS=True.")
         kind: Any = errors._class_for_state(state)
         return kind("\n".join(lines), info=info)  # type: ignore[no-any-return]
     if isinstance(error, TimeoutError):
@@ -166,9 +180,22 @@ def _compares(query: str, params: Sequence[Any]) -> bool:
 
 #: What returns rows, or counts them. For the others, one trip to the server is enough.
 _ROWS = {
-    "select", "insert", "update", "delete", "merge", "with", "values", "table", "show", "explain", "fetch",
-    "execute", "call",
-}  # fmt: skip
+    "select",
+    "insert",
+    "update",
+    "delete",
+    "merge",
+    "with",
+    "values",
+    "table",
+    "show",
+    "explain",
+    "fetch",
+    "execute",
+    "call",
+}
+#: After these, what was prepared may be wrong, or gone.
+_CHANGES = {"alter", "drop", "discard", "deallocate"}
 _CONTROL = {"begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release"}
 _first_word = re.compile(r"(?:\s|\(|--[^\n]*(?:\n|$)|/\*.*?\*/)*(\w*)", re.DOTALL)
 _pieces = re.compile(
@@ -251,6 +278,10 @@ class _Real(asyncpg.Connection):  # type: ignore[misc]
 
     name = "none"
 
+    def _get_unique_id(self, prefix: str) -> str:
+        # asyncpg counts from 1 in each process: behind a pooler, two would have other queries of the same name
+        return f"__asyncpg_{prefix}_{uuid4().hex}"
+
 
 def read_as_text(real: Any, oids: Any) -> None:
     settings = real._protocol.get_settings()
@@ -281,6 +312,9 @@ class _Bytes(BytesDumper):
     def dump(self, obj: Any) -> bytes:
         return b"\\x" + bytes(obj.obj if isinstance(obj, psycopg.Binary) else obj).hex().encode()
 
+    def quote(self, obj: Any) -> bytes:
+        return b" E'\\" + self.dump(obj) + b"'"
+
 
 class Info:
     """`connection.info`"""
@@ -309,14 +343,28 @@ class Info:
         return TransactionStatus.INTRANS if self._real.is_in_transaction() else TransactionStatus.IDLE
 
 
+#: What a statement prepared before a table changed can give, or one that the server does not have any more.
+_STALE = (
+    asyncpg.InvalidCachedStatementError,
+    asyncpg.InvalidSQLStatementNameError,
+    asyncpg.UndefinedFunctionError,  # no operator between the new type and that of a parameter
+    asyncpg.DatatypeMismatchError,
+)
+
+
 class Connection:
+    #: how many times the statements of all the connections were found to be old
+    version = 0
     #: for psycopg, which adapts values without a connection too
     connection = None
 
-    def __init__(self, real: Any, adapters: AdaptersMap) -> None:
+    def __init__(self, real: Any, adapters: AdaptersMap, is_pooled: bool) -> None:
         self.real = real
         self.adapters = AdaptersMap(adapters)
         self.info = Info(real)
+        self.is_pooled = is_pooled
+        self._version = Connection.version
+        self._known: set[str] = set()
         self.autocommit = True
         self.isolation_level: psycopg.IsolationLevel | None = None
         self.timezone: Any = UTC
@@ -337,8 +385,7 @@ class Connection:
             self.real._protocol.get_settings().remove_python_codec(_TIMESTAMPTZ, "", "")
         else:
             read_as_text(self.real, [_TIMESTAMPTZ])
-        self.real._drop_local_statement_cache()
-        self._described.clear()
+        self.forget()
 
     @property
     def closed(self) -> bool:
@@ -426,47 +473,86 @@ class Connection:
             level = self.isolation_level
             await self.real.execute(f"BEGIN ISOLATION LEVEL {level.name.replace('_', ' ')}" if level else "BEGIN")
 
+    def forget(self) -> None:
+        """The statements prepared so far, which may be for tables as they were before."""
+        self.real._drop_local_statement_cache()
+        self._typed.clear()
+        self._described.clear()
+        self._known.clear()
+        self._version = Connection.version
+
+    async def _prepared(self, query: str, ask: Callable[[], Awaitable[_Result]]) -> _Result:
+        """Once more if the statement was prepared before a table changed, unless that would lose a transaction."""
+        if self._version != Connection.version:
+            self.forget()
+        is_inside, is_known = self.real.is_in_transaction(), query in self._known
+        await self.begin()
+        try:
+            found = await ask()
+        except _STALE:
+            if not is_known:
+                raise
+            Connection.version += 1  # the other connections have the same ones
+            self.forget()
+            if is_inside:
+                raise
+            if self.real.is_in_transaction():
+                await self.real.execute("ROLLBACK")
+                await self.begin()
+            return await ask()
+        if len(self._known) > 1000:
+            self._known.clear()
+        self._known.add(query)
+        return found
+
     async def bound(self, query: str, params: Any) -> _Result:
         if _compares(query, params):
             [found] = await self.written(self.literal(query, params), is_constant=False)
             return found
-        await self.begin()
-        try:
+
+        async def ask() -> _Result:
             return await self.ask(*await self._bind(query, params))
-        except BaseException:
-            self._typed.clear()  # the schema may have changed
-            raise
+
+        return await self._prepared(query, ask)
 
     async def written(self, query: str, is_constant: bool) -> list[_Result]:
         """What a query that may be several gives."""
-        await self.begin()
         statements = _statements(query)
-        if len(statements) == 1:
-            if _word(query) in _ROWS:
-                return [await self.ask(query, (), is_constant)]
+        if len(statements) == 1 and _word(query) in _ROWS and is_constant:
+            return [await self._prepared(query, lambda: self.ask(query, ()))]
+        await self.begin()
+        words = {*map(_word, statements)}
+        try:
+            if len(statements) == 1 and words <= _ROWS:
+                return [await self.ask(query, (), is_cached=False)]
             if _nothing.fullmatch(query):  # asyncpg fails on the answer, and the pool asks this
                 await self.real.execute("select")
                 return [_EMPTY]
-            return [_Result((), await self.real.execute(query), None, [])]
-        words = {*map(_word, statements)}
-        if not words & _ROWS or re.search(r"\bbegin\s+atomic\b", query, re.IGNORECASE):
-            return [_Result((), await self.real.execute(query), None, [])]
-        if self.real.is_in_transaction() or words & _CONTROL:
-            return [found for one in statements for found in await self.written(one, is_constant=False)]
-        async with self.real.transaction():
-            return [found for one in statements for found in await self.written(one, is_constant=False)]
+            if not words & _ROWS or re.search(r"\bbegin\s+atomic\b", query, re.IGNORECASE):
+                return [_Result((), await self.real.execute(query), None, [])]
+            if self.real.is_in_transaction() or words & _CONTROL:
+                return [found for one in statements for found in await self.written(one, is_constant=False)]
+            async with self.real.transaction():
+                return [found for one in statements for found in await self.written(one, is_constant=False)]
+        finally:
+            if words & _CHANGES:
+                self.forget()
 
     async def ask(self, query: str, params: Sequence[Any], is_cached: bool = True) -> _Result:
         real = self.real
+        if not real.is_in_transaction():
+            if self.is_pooled:
+                async with real.transaction():
+                    return await self.ask(query, params, is_cached)
+            if not is_cached:
+                # with a name: behind a pooler, the one without could be replaced by that of another client
+                statement = await real._get_statement(query, None, use_cache=False, named=True)
+                real._stmts_to_close.add(statement)  # with the next one
+                return await self._answer(statement, params, is_cached)
+        return await self._answer(await real._get_statement(query, None, use_cache=is_cached), params, is_cached)
 
-        def execute(statement: Any, timeout: Any) -> Any:
-            return real._protocol.bind_execute(statement, params, "", 0, True, timeout)
-
-        if is_cached:
-            (rows, status, _), statement = await real._do_execute(query, execute, None)
-        else:
-            statement = await real._get_statement(query, None, use_cache=False)
-            rows, status, _ = await execute(statement, None)
+    async def _answer(self, statement: Any, params: Sequence[Any], is_cached: bool) -> _Result:
+        rows, status, _ = await self.real._protocol.bind_execute(statement, params, "", 0, True, None)
         described = self._described.get(statement)
         if described is None:
             described = self._describe(statement)
@@ -491,7 +577,7 @@ class Connection:
 
 
 def _from_text(load: Callable[[Any], Any]) -> Callable[[str], Any]:
-    return lambda text: load(text.encode())  # bytes for a "char"
+    return lambda text: load(text.encode())
 
 
 class Cursor:
@@ -727,7 +813,7 @@ class Dialect(PGDialectAsync_psycopg):
         dbapi_connection.terminate()
 
 
-def connect(params: dict[str, Any], session: str) -> Connection:
+def connect(params: dict[str, Any], session: str, is_pooled: bool) -> Connection:
     query = {name: params[name] for name in _SSL if name in params}
     settings = {name: str(params[name]) for name in _SETTINGS if name in params}
     given = {
@@ -739,13 +825,19 @@ def connect(params: dict[str, Any], session: str) -> Connection:
         "passfile": params.get("passfile"),
         "timeout": float(params["connect_timeout"]) if params.get("connect_timeout") else None,
     }
-    with _errors():
-        real = wait(
-            asyncpg.connect(
-                f"postgresql://?{urlencode(query)}",
-                **{name: value for name, value in given.items() if value is not None or name == "timeout"},
-                server_settings={"TimeZone": session, **settings},
-                connection_class=_Real,
+    try:
+        with _errors():
+            real = wait(
+                asyncpg.connect(
+                    f"postgresql://?{urlencode(query)}",
+                    **{name: value for name, value in given.items() if value is not None or name == "timeout"},
+                    server_settings={"TimeZone": session, **settings},
+                    connection_class=_Real,
+                    statement_cache_size=0 if is_pooled else 100,
+                )
             )
-        )
-    return Connection(real, params["context"].adapters)
+    except psycopg.OperationalError:
+        raise
+    except psycopg.Error as error:  # as psycopg: whatever the server refuses, a database that is not there...
+        raise psycopg.OperationalError(f"connection failed: {error}") from error
+    return Connection(real, params["context"].adapters, is_pooled)

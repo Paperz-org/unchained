@@ -6,7 +6,7 @@ import enum
 import json
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from ipaddress import ip_address, ip_interface
 from typing import Any
@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
+from django.conf import settings
 from django.contrib.auth.models import Group, User
 from django.db import DatabaseError, connection, connections, models
 from django.db.backends.postgresql.psycopg_any import DateRange, DateTimeTZRange, Inet, Jsonb, NumericRange
@@ -22,7 +23,7 @@ from django.db.models.functions import Cast, Concat
 from psycopg import sql
 from psycopg.types.multirange import Multirange
 
-from unchained.asyncdb import run_sync
+from unchained.asyncdb import atomic, run_sync
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -43,31 +44,131 @@ PARIS = ZoneInfo("Europe/Paris")
 WHEN = datetime.datetime(2026, 12, 26, 9, 30, 1, 123456, tzinfo=UTC)
 DAY = datetime.date(2026, 12, 26)
 VALUES: list[Any] = [
-    None, True, False, 0, -1, 32767, 32768, -32769, 2**31, 2**63 - 1, 2**63, 10**40, 1.5, -0.0, 1e300, float("inf"),
-    float("nan"), Decimal("1.50"), Decimal("-1E+5"), Decimal("NaN"), Decimal("0.000001"), "", "é ' \\ %s 🎉", "12",
-    Text("sub"), Colour.RED, b"\x00'\\\xff", bytearray(b"a"), memoryview(b"b"), DAY, datetime.date(1, 1, 1),
-    datetime.date(9999, 12, 31), WHEN, WHEN.replace(tzinfo=None), WHEN.astimezone(PARIS), datetime.time(9, 30),
-    datetime.time(9, 30, tzinfo=UTC), datetime.timedelta(days=-3, seconds=5, microseconds=7),
-    datetime.timedelta(days=4000), uuid.UUID(int=5), ip_address("10.0.0.1"), ip_interface("10.0.0.1/8"),
-    ip_address("::1"), Jsonb({"a": [1, None, "é"]}), Jsonb(None), [1, 2, None], [70000, 1], ["a", 'b"c', None], [[1, 2], [3, 4]],
-    [DAY], [WHEN], [1.5], [Decimal("1.5")], [uuid.UUID(int=5)], [], [None], [True], [Colour.RED], [b"\x00'\\"], psycopg.Binary(b"\x00'\\"), NumericRange(1, 5),
-    NumericRange(None, 5, "(]"), NumericRange(empty=True), DateRange(DAY, None), DateTimeTZRange(WHEN, None),
-    [NumericRange(1, 2)], Multirange([NumericRange(1, 2)]), (1, "a"),
-]  # fmt: skip
+    None,
+    True,
+    False,
+    0,
+    -1,
+    32767,
+    32768,
+    -32769,
+    2**31,
+    2**63 - 1,
+    2**63,
+    10**40,
+    1.5,
+    -0.0,
+    1e300,
+    float("inf"),
+    float("nan"),
+    Decimal("1.50"),
+    Decimal("-1E+5"),
+    Decimal("NaN"),
+    Decimal("0.000001"),
+    "",
+    "é ' \\ %s 🎉",
+    "12",
+    Text("sub"),
+    Colour.RED,
+    b"\x00'\\\xff",
+    bytearray(b"a"),
+    memoryview(b"b"),
+    DAY,
+    datetime.date(1, 1, 1),
+    datetime.date(9999, 12, 31),
+    WHEN,
+    WHEN.replace(tzinfo=None),
+    WHEN.astimezone(PARIS),
+    datetime.time(9, 30),
+    datetime.time(9, 30, tzinfo=UTC),
+    datetime.timedelta(days=-3, seconds=5, microseconds=7),
+    datetime.timedelta(days=4000),
+    uuid.UUID(int=5),
+    ip_address("10.0.0.1"),
+    ip_interface("10.0.0.1/8"),
+    ip_address("::1"),
+    Jsonb({"a": [1, None, "é"]}),
+    Jsonb(None),
+    [1, 2, None],
+    [70000, 1],
+    ["a", 'b"c', None],
+    [[1, 2], [3, 4]],
+    [DAY],
+    [WHEN],
+    [1.5],
+    [Decimal("1.5")],
+    [uuid.UUID(int=5)],
+    [],
+    [None],
+    [True],
+    [Colour.RED],
+    [b"\x00'\\"],
+    psycopg.Binary(b"\x00'\\"),
+    NumericRange(1, 5),
+    NumericRange(None, 5, "(]"),
+    NumericRange(empty=True),
+    DateRange(DAY, None),
+    DateTimeTZRange(WHEN, None),
+    [NumericRange(1, 2)],
+    Multirange([NumericRange(1, 2)]),
+    (1, "a"),
+]
 
 READ = [
-    "1::smallint", "1::bigint", "1.1::real", "1.1::double precision", "'a'::char(3)", "'a'::\"char\"", "'n'::name",
-    "'12:00+02'::timetz", "'24:00'::time", "'1 mon 2 days 03:04:05.6'::interval", "'-1 year'::interval", "'2 years 3 months'::interval",
-    "'10.0.0.1'::inet", "'10.0.0.0/8'::cidr", "'08:00:2b:01:02:03'::macaddr", "'(1,2)'::point", "'<(1,2),3>'::circle",
-    "'101'::bit(3)", "'101'::varbit", "'{\"a\": 1}'::json", "'{\"a\": 1.10}'::jsonb", "'<a/>'::xml", "12.5::money", "'a b'::tsvector",
-    "'a & b'::tsquery", "null::int", "'{1,null}'::int[]", "'{{a,b},{c,d}}'::text[]", "'{}'::int[]", "'{2020-01-01 00:00+02}'::timestamptz[]",
-    "'[1,3)'::int4range", "'{[1,3)}'::int4multirange", "'[2020-01-01 00:00+02,)'::tstzrange", "row(1,'a',null)", "array[row(1,'b')]",
-    "pg_sleep(0)", "'pg_class'::regclass", "1::oid", "'infinity'::float", "'NaN'::numeric", "'Infinity'::numeric",
-    "'2020-06-01 12:00+00'::timestamptz", "'2020-06-01 12:00'::timestamp", "'\\x00ff'::bytea", "'0/16B3748'::pg_lsn", "1.10::numeric(10,3)",
-    "'x'::unknown", "'a'", "array['10.0.0.1'::inet]", "'00000000-0000-0000-0000-000000000005'::uuid", "'{12:00}'::time[]",
-]  # fmt: skip
+    "1::smallint",
+    "1::bigint",
+    "1.1::real",
+    "1.1::double precision",
+    "'a'::char(3)",
+    "'a'::\"char\"",
+    "'n'::name",
+    "'12:00+02'::timetz",
+    "'24:00'::time",
+    "'1 mon 2 days 03:04:05.6'::interval",
+    "'-1 year'::interval",
+    "'2 years 3 months'::interval",
+    "'10.0.0.1'::inet",
+    "'10.0.0.0/8'::cidr",
+    "'08:00:2b:01:02:03'::macaddr",
+    "'(1,2)'::point",
+    "'<(1,2),3>'::circle",
+    "'101'::bit(3)",
+    "'101'::varbit",
+    "'{\"a\": 1}'::json",
+    "'{\"a\": 1.10}'::jsonb",
+    "'<a/>'::xml",
+    "12.5::money",
+    "'a b'::tsvector",
+    "'a & b'::tsquery",
+    "null::int",
+    "'{1,null}'::int[]",
+    "'{{a,b},{c,d}}'::text[]",
+    "'{}'::int[]",
+    "'{2020-01-01 00:00+02}'::timestamptz[]",
+    "'[1,3)'::int4range",
+    "'{[1,3)}'::int4multirange",
+    "'[2020-01-01 00:00+02,)'::tstzrange",
+    "row(1,'a',null)",
+    "array[row(1,'b')]",
+    "pg_sleep(0)",
+    "'pg_class'::regclass",
+    "1::oid",
+    "'infinity'::float",
+    "'NaN'::numeric",
+    "'Infinity'::numeric",
+    "'2020-06-01 12:00+00'::timestamptz",
+    "'2020-06-01 12:00'::timestamp",
+    "'\\x00ff'::bytea",
+    "'0/16B3748'::pg_lsn",
+    "1.10::numeric(10,3)",
+    "'x'::unknown",
+    "'a'",
+    "array['10.0.0.1'::inet]",
+    "'00000000-0000-0000-0000-000000000005'::uuid",
+    "'{12:00}'::time[]",
+]
 
-DRIVER = os.environ.get("DRIVER", "asyncpg")
+DRIVER = settings.DATABASES["default"].get("OPTIONS", {}).get("driver")
 told_types = pytest.mark.skipif(DRIVER == "psycopg", reason="how asyncpg asks")
 
 Ask = Callable[[Any], Any]
@@ -136,11 +237,30 @@ async def test_a_value_read(expression: str) -> None:
 
 
 COLUMNS = {
-    "smallint": 5, "integer": 5, "bigint": 5, "numeric(5,2)": Decimal("1.5"), "double precision": 1.5, "real": 1.5,
-    "text": "5", "varchar(5)": "5", "char(5)": "5", "boolean": True, "date": DAY, "time": datetime.time(9), "timestamp": WHEN.replace(tzinfo=None),
-    "timestamptz": WHEN, "interval": datetime.timedelta(1), "uuid": uuid.UUID(int=5), "bytea": b"a", "inet": Inet("10.0.0.1"),
-    "jsonb": Jsonb([1]), "json": Jsonb([1]), "integer[]": [1], "text[]": ["a"], "int4range": NumericRange(1, 2),
-}  # fmt: skip
+    "smallint": 5,
+    "integer": 5,
+    "bigint": 5,
+    "numeric(5,2)": Decimal("1.5"),
+    "double precision": 1.5,
+    "real": 1.5,
+    "text": "5",
+    "varchar(5)": "5",
+    "char(5)": "5",
+    "boolean": True,
+    "date": DAY,
+    "time": datetime.time(9),
+    "timestamp": WHEN.replace(tzinfo=None),
+    "timestamptz": WHEN,
+    "interval": datetime.timedelta(1),
+    "uuid": uuid.UUID(int=5),
+    "bytea": b"a",
+    "inet": Inet("10.0.0.1"),
+    "jsonb": Jsonb([1]),
+    "json": Jsonb([1]),
+    "integer[]": [1],
+    "text[]": ["a"],
+    "int4range": NumericRange(1, 2),
+}
 TEXTS = [
     "5",
     "2026-12-26",
@@ -264,11 +384,23 @@ async def test_the_details_of_an_error() -> None:
             except DatabaseError as error:
                 cause: Any = error.__cause__
                 diag = cause.diag
-                found.append((
-                    type(cause), cause.sqlstate, diag.sqlstate, diag.constraint_name, diag.table_name, diag.column_name,
-                    diag.message_primary, diag.message_detail, diag.message_hint, diag.severity, diag.statement_position,
-                    diag.source_function, [line for line in str(error).split("\n") if line[:4] != "LINE" and line.strip(" ^")],
-                ))  # fmt: skip
+                found.append(
+                    (
+                        type(cause),
+                        cause.sqlstate,
+                        diag.sqlstate,
+                        diag.constraint_name,
+                        diag.table_name,
+                        diag.column_name,
+                        diag.message_primary,
+                        diag.message_detail,
+                        diag.message_hint,
+                        diag.severity,
+                        diag.statement_position,
+                        diag.source_function,
+                        [line for line in str(error).split("\n") if line[:4] != "LINE" and line.strip(" ^")],
+                    )
+                )
         return found
 
     assert "only_one" in await same(ask)
@@ -278,9 +410,14 @@ async def test_the_connection_tells_the_same() -> None:
     def ask(_: Any) -> Any:
         info = connection.connection.info
         return (
-            info.server_version, info.parameter_status("TimeZone"), info.parameter_status("nothing"),
-            info.transaction_status, connection.is_usable(), connection.pg_version, connection.get_autocommit(),
-        )  # fmt: skip
+            info.server_version,
+            info.parameter_status("TimeZone"),
+            info.parameter_status("nothing"),
+            info.transaction_status,
+            connection.is_usable(),
+            connection.pg_version,
+            connection.get_autocommit(),
+        )
 
     await same(ask)
 
@@ -352,12 +489,14 @@ async def test_postgres_lookups() -> None:
     assert [group.name async for group in Group.objects.filter(name__in=["dog", None])] == ["dog"]
 
 
-async def test_a_schema_that_changes() -> None:
-    def change(query: str) -> None:
-        with connection.cursor() as cursor:
-            cursor.execute(query)
-        connection.close()
+def change(query: str) -> None:
+    """By another connection."""
+    with connection.cursor() as cursor:
+        cursor.execute(query)
+    connection.close()
 
+
+async def test_a_schema_that_changes() -> None:
     async def names() -> list[Any]:
         return [name async for name in Group.objects.filter(name__gte="0").values_list("name", flat=True)]
 
@@ -419,3 +558,172 @@ async def test_expressions_on_the_server() -> None:
     await Group.objects.filter(name="g1").aupdate(name=Concat(F("name"), Value("!")))
     assert await Group.objects.filter(name__endswith="!").acount() == 1
     assert json.loads(await run_sync(lambda: Group.objects.filter(name="g2").explain(format="json")))
+
+
+async def test_a_literal_of_django_itself() -> None:
+    from psycopg.sql import quote
+
+    def ask(cursor: Any) -> Any:
+        values = [b"\x00 text'\\", "a\\b'", 5, WHEN, [1, 2]]
+        cursor.execute(f"select {', '.join(quote(value, connection.connection) for value in values)}")
+        found = [*cursor.fetchone()]
+        return bytes(found[0]), found[1:3]
+
+    await same(ask)
+
+
+@pytest.fixture
+def table() -> Iterator[None]:
+    change("drop table if exists moved; create table moved (code varchar(9), other int)")
+    yield
+    change("drop table moved")
+
+
+READ_IT = "select * from moved where code = %s"
+
+
+async def read(param: str = "5") -> list[Any]:
+    """As Django does what it compiles."""
+
+    def ask() -> list[Any]:
+        with connection.cursor() as cursor:
+            real: Any = cursor.cursor
+            if DRIVER == "asyncpg":
+                real.is_typed = True
+            cursor.execute(READ_IT, [param])
+            return [*cursor.fetchall()]
+
+    return await run_sync(ask)
+
+
+CHANGED = [
+    ("alter table moved add column more int", [("5", 1, None)]),
+    ("alter table moved drop column other", [("5",)]),
+    # the parameter was a text, and an integer has no operator for it
+    ("alter table moved alter column code type int using code::int", [(5, 1)]),
+    ("drop table moved; create table moved (code int, other int); insert into moved values (5, 1)", [(5, 1)]),
+]
+
+
+@pytest.mark.parametrize(("query", "after"), CHANGED)
+async def test_a_table_changed_by_another_connection(query: str, after: list[Any], table: None) -> None:
+    await asyncio.to_thread(change, "insert into moved values ('5', 1)")
+    assert await read() == [("5", 1)]
+    await asyncio.to_thread(change, query)
+    assert await read() == after
+
+
+@pytest.mark.parametrize(("query", "after"), CHANGED)
+async def test_a_table_changed_before_a_transaction(query: str, after: list[Any], table: None) -> None:
+    await asyncio.to_thread(change, "insert into moved values ('5', 1)")
+    assert await read() == [("5", 1)]
+    await asyncio.to_thread(change, query)
+    async with atomic():
+        assert await read() == after
+        await Group.objects.acreate(name="kept")
+    assert await Group.objects.acount() == 1
+
+
+@told_types
+async def test_a_table_changed_during_a_transaction(table: None) -> None:
+    """It fails, and only once for all connections: what the transaction has done cannot be done again."""
+
+    async def use(*, is_first: bool) -> list[Any]:
+        async with atomic():
+            if not is_first:
+                await Group.objects.acreate(name="lost")
+            return await read()
+
+    await asyncio.to_thread(change, "insert into moved values ('5', 1)")
+    await asyncio.gather(*[use(is_first=False) for _ in range(4)], return_exceptions=True)
+    await Group.objects.all().adelete()
+    await asyncio.gather(*[use(is_first=True) for _ in range(4)])
+    await asyncio.to_thread(change, "alter table moved add column more int")
+    with pytest.raises(DatabaseError, match="cached statement plan is invalid"):
+        await use(is_first=False)
+    assert not await Group.objects.aexists()
+    assert await asyncio.gather(*[read() for _ in range(4)]) == [[("5", 1, None)]] * 4
+
+
+async def test_a_table_changed_by_the_same_transaction(table: None) -> None:
+    async with atomic():
+        assert await read() == []
+        await run_sync(lambda: connection.cursor().execute("alter table moved add column more int"))
+        await run_sync(lambda: connection.cursor().execute("insert into moved values ('5', 1, 2)"))
+        assert await read() == [("5", 1, 2)]
+
+
+@pytest.mark.parametrize("query", ["deallocate all", "discard all"])
+async def test_statements_that_the_server_no_longer_has(query: str) -> None:
+    async def names() -> list[Any]:
+        return [name async for name in Group.objects.filter(name="1").values_list("name", flat=True)]
+
+    await Group.objects.acreate(name="1")
+    assert await names() == ["1"]
+    await run_sync(lambda: connection.cursor().execute(query))
+    assert await names() == ["1"]
+    # without a word to us
+    await run_sync(lambda: connection.cursor().execute(f"do $$ begin execute '{query}'; end $$"))
+    assert await names() == ["1"]
+
+
+async def test_errors_have_the_class_of_their_code() -> None:
+    codes = [
+        "P0001",
+        "P1234",
+        "ZZ123",
+        "0A000",
+        "21000",
+        "22012",
+        "22P02",
+        "23000",
+        "23001",
+        "23502",
+        "23503",
+        "23505",
+        "23514",
+        "23P01",
+        "24000",
+        "25006",
+        "25P01",
+        "26000",
+        "27000",
+        "28000",
+        "28P01",
+        "2B000",
+        "2D000",
+        "2F000",
+        "34000",
+        "38000",
+        "39000",
+        "3B001",
+        "3D000",
+        "3F000",
+        "40001",
+        "40P01",
+        "42501",
+        "42601",
+        "42703",
+        "42P01",
+        "44000",
+        "53000",
+        "53300",
+        "54000",
+        "55000",
+        "55P03",
+        "57000",
+        "57014",
+        "58000",
+        "F0000",
+        "HV000",
+        "P0002",
+        "XX000",
+        "XX001",
+    ]
+    for code in codes:
+        query = f"do $$ begin raise exception 'no' using errcode = '{code}', detail = 'more', hint = 'try'; end $$"
+
+        def ask(cursor: Any, query: str = query) -> Any:
+            cursor.execute(query)
+
+        assert await run_sync(told, ask) == await asyncio.to_thread(told, ask), code

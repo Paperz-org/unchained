@@ -26,6 +26,8 @@ authors = [
 
 [project.optional-dependencies]
 postgresql = ["psycopg[binary,pool]>=3.2"]
+# faster than psycopg in async code; the adapter uses private parts of both
+asyncpg = ["unchained[postgresql]", "asyncpg>=0.32,<0.33", "psycopg>=3.3,<3.4"]
 mysql = ["aiomysql>=0.3", "cryptography"]
 
 [project.scripts]

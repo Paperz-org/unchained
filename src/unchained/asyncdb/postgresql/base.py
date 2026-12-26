@@ -103,11 +103,13 @@ class DatabaseWrapper(Bridged, base.DatabaseWrapper):
             return "psycopg"
         from .asyncpg_driver import OPTIONS
 
-        # with these settings, a pooler may give each query another connection, which statements prepared
-        # by asyncpg do not stand
-        is_pooled = self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
-        given = {*options} - {"driver", "pool", "isolation_level", "assume_role", "server_side_binding"}
-        return "psycopg" if is_pooled or given - OPTIONS else "asyncpg"
+        given = {*options} - {"pool", "isolation_level", "assume_role", "server_side_binding", "prepare_threshold"}
+        return "psycopg" if self._is_pooled() or given - OPTIONS else "asyncpg"
+
+    def _is_pooled(self) -> bool:
+        """Whether a pooler may give each transaction another connection: nothing prepared can stay."""
+        is_never_prepared = self.settings_dict["OPTIONS"].get("prepare_threshold", 0) is None
+        return is_never_prepared or bool(self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"))
 
     def get_connection_params(self) -> dict[str, Any]:
         params: dict[str, Any] = super().get_connection_params()
@@ -142,7 +144,7 @@ class DatabaseWrapper(Bridged, base.DatabaseWrapper):
 
             if unknown := {*params} - _OF_DJANGO - asyncpg.OPTIONS:
                 raise ImproperlyConfigured(f"asyncpg does not have these OPTIONS: {', '.join(sorted(unknown))}.")
-            found: Any = asyncpg.connect(params, self.timezone_name)
+            found: Any = asyncpg.connect(params, self.timezone_name, self._is_pooled())
             found.isolation_level = level
             return found
         from .driver import CURSORS, connect
