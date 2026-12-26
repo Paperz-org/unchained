@@ -17,6 +17,8 @@ from typing import Any
 import httpx
 
 BIN = Path(sys.executable).parent
+#: Seconds until something counts as stuck, not slow: a busy machine takes ten times longer than an idle one.
+STUCK = 90
 UNCHAINED = str(BIN / "unchained")
 
 
@@ -37,7 +39,7 @@ def run(*command: str, cwd: Path, **extra: str) -> subprocess.CompletedProcess[s
         command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     ) as process:
         try:
-            output, errors = process.communicate(timeout=60)
+            output, errors = process.communicate(timeout=STUCK)
         except subprocess.TimeoutExpired as error:
             process.send_signal(signal.SIGABRT)  # Python then says where each thread is
             error.add_note("\n".join(process.communicate()))
@@ -90,8 +92,8 @@ def serving(*command: str, cwd: Path, **extra: str) -> Iterator[httpx.Client]:
             start_new_session=True,
         )
     try:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=10) as client:
-            deadline = time.monotonic() + 40
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=STUCK) as client:
+            deadline = time.monotonic() + STUCK
             while True:
                 try:
                     client.get("/")
@@ -108,4 +110,4 @@ def serving(*command: str, cwd: Path, **extra: str) -> Iterator[httpx.Client]:
         # the whole group: development servers have a child that reloads
         if server.poll() is None:
             os.killpg(server.pid, 15)
-        server.wait(10)
+        server.wait(STUCK)
