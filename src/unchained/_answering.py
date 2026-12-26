@@ -5,7 +5,8 @@ ninja calls Python code for each object, then makes dictionaries, then JSON.
 """
 
 import json
-from functools import cache, partial
+import sys
+from functools import cache
 from inspect import getattr_static
 from typing import Any, NamedTuple, get_args, get_origin
 
@@ -17,7 +18,6 @@ from django.db.models.fields.related_descriptors import (
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
-from django.db.models.manager import BaseManager
 from django.http import HttpResponse
 from ninja import NinjaAPI, Schema
 from ninja.operation import Operation
@@ -26,8 +26,9 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, SchemaSerializer, SchemaValidator
 
 from ._asking import is_ninja, is_simple, validator
-from ._prefetching import related
+from ._prefetching import list_of
 from ._reading import is_column
+from ._structs import write
 
 _ninja: Any = Operation._result_to_response
 _NATIVE = {"int", "float", "bool", "str"}
@@ -62,16 +63,6 @@ def _types(schema: Any) -> set[str]:
 
 def _listed(found: Any) -> list[Any]:
     return found if type(found) is list else list(found.all())
-
-
-def _list_of(kind: Any, name: str) -> str | None:
-    """An attribute with the related objects, for pydantic to read without a manager for each object."""
-    if getattr(kind, name).related_manager_cls.all is not BaseManager.all:
-        return None
-    attribute = f"_unchained_{name}"
-    if attribute not in vars(kind):
-        setattr(kind, attribute, property(partial(related, attribute=name)))
-    return attribute
 
 
 class _Left(Exception):
@@ -118,7 +109,7 @@ class _Reader:
 
     def read(self, field: Any, kind: Any, name: str) -> Any:
         read = {**field, "schema": self.field(field["schema"], kind, name)}
-        if isinstance(getattr_static(kind, name, None), ReverseManyToOneDescriptor) and (found := _list_of(kind, name)):
+        if isinstance(getattr_static(kind, name, None), ReverseManyToOneDescriptor) and (found := list_of(kind, name)):
             read["validation_alias"] = found
         return read
 
@@ -181,7 +172,7 @@ def _is_usual(api: Any, renderer: Any) -> bool:
     encoder = getattr(renderer, "encoder_class", object)
     return (
         api.create_response is NinjaAPI.create_response
-        and renderer.render is JSONRenderer.render
+        and (renderer.render is JSONRenderer.render or getattr(renderer.render, "direct", False))
         and all(
             getattr(encoder, name) is getattr(json.JSONEncoder, name) for name in ("__init__", "encode", "iterencode")
         )
@@ -234,9 +225,26 @@ def _for(result: Any, status: Any, model: Any) -> tuple[Any, Direct] | None:
     return (values, direct) if direct else None
 
 
+def _writes_json(api: Any, temporal_response: HttpResponse) -> bool:
+    renderer: Any = api.renderer
+    usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
+    return usual(type(api), type(renderer)) and not renderer.json_dumps_params and temporal_response.charset == "utf-8"
+
+
 def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpResponse) -> Any:
     models: Any = self.response_models
     [(status, model), *others] = models.items()
+    content: Any = None
+    if (
+        "msgspec" in sys.modules
+        and isinstance(status, int)
+        and not others
+        and _writes_json(self.api, temporal_response)
+        and (content := write(model, result)) is not None
+    ):
+        temporal_response.status_code = status
+        temporal_response.content = content
+        return temporal_response
     found = None if others else _for(result, status, model)
     if not found:
         return _ninja(self, request, result, temporal_response)
@@ -249,14 +257,7 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         "exclude_none": self.exclude_none,
         "context": context,
     }
-    renderer: Any = self.api.renderer
-    usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
-    to_json = (
-        direct.native
-        and usual(type(self.api), type(renderer))
-        and not renderer.json_dumps_params
-        and temporal_response.charset == "utf-8"
-    )
+    to_json = direct.native and _writes_json(self.api, temporal_response)
     try:
         valid = direct.validate(values, context=context)
         content = direct.serializer.to_json(valid, **options) if to_json else None

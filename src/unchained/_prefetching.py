@@ -5,11 +5,13 @@ Django makes a manager and a query for each object, only to keep the list in the
 """
 
 from collections.abc import Iterator
+from functools import partial
 from threading import get_ident
 from typing import Any
 
 from django.db.models import query
 from django.db.models.fields.related_descriptors import ReverseManyToOneDescriptor
+from django.db.models.manager import BaseManager
 
 _query: Any = query  # its stubs lack what is used here
 _django = _query.prefetch_one_level
@@ -192,3 +194,13 @@ def related(instance: Any, attribute: str) -> list[Any]:
 
 def prefetch_lists() -> None:
     _query.prefetch_one_level = _prefetch
+
+
+def list_of(kind: Any, name: str) -> str | None:
+    """An attribute with the related objects, for pydantic to read without a manager for each object."""
+    if getattr(kind, name).related_manager_cls.all is not BaseManager.all:
+        return None
+    attribute = f"_unchained_{name}"
+    if attribute not in vars(kind):
+        setattr(kind, attribute, property(partial(related, attribute=name)))
+    return attribute

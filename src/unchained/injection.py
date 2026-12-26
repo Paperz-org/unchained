@@ -21,6 +21,7 @@ from django.http import HttpRequest
 from ninja import Status
 from ninja.errors import ConfigError
 
+from . import _structs as structs
 from .asyncdb import run_sync
 from .custom import BaseCustom
 from .request import as_request
@@ -265,6 +266,8 @@ def injectable(view: Call, is_paginated: bool = False) -> Call:
     returned = inspect.signature(view, eval_str=True).return_annotation
     vars(wrapper).update(
         _injected=True,
-        __signature__=inspect.Signature([request, *parsed.values()], return_annotation=returned),
+        __signature__=inspect.Signature(
+            [request, *map(structs.parameter, parsed.values())], return_annotation=returned
+        ),
     )
     return wrapper

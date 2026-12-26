@@ -29,6 +29,7 @@ postgresql = ["psycopg[binary,pool]>=3.2"]
 # faster than psycopg in async code; the adapter uses private parts of both
 asyncpg = ["unchained[postgresql]", "asyncpg>=0.32,<0.33", "psycopg>=3.3,<3.4"]
 mysql = ["aiomysql>=0.3", "cryptography"]
+msgspec = ["msgspec>=0.20"]
 
 [project.scripts]
 unchained = "unchained.cli:main"
@@ -57,7 +58,7 @@ dev = [
     "ruff>=0.11.2",
     "ty>=0.0.1a13",
     "pytest-asyncio>=1",
-    "unchained[asyncpg,mysql]",
+    "unchained[asyncpg,msgspec,mysql]",
     { include-group = "popular" },
 ]
 # Django packages the tests use

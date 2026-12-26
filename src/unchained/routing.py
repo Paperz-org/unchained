@@ -18,6 +18,7 @@ from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
+from . import _structs as structs
 from ._counting import count_once
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
@@ -137,6 +138,7 @@ class Router(Routes, ninja.Router):
     def add_api_operation(self, path: str, methods: list[str], view_func: Call, **options: Any) -> None:
         if options.get("response", NOT_SET) is NOT_SET:
             options["response"] = _returned(view_func)
+        options["response"] = structs.response(options["response"], options)
         super().add_api_operation(path, methods, injectable(view_func), **options)
 
 

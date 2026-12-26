@@ -5,6 +5,7 @@ ninja wraps each object in Python code that is there to read models of Django. J
 a form has none: pydantic gets the same schema without it.
 """
 
+import sys
 from functools import cache
 from typing import Any
 
@@ -12,6 +13,8 @@ from ninja import Schema
 from ninja.params.models import ParamModel
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator
+
+from ._structs import read
 
 _ninja: Any = vars(Schema)["_run_root_validator"].__func__
 #: where a schema has others
@@ -86,6 +89,8 @@ def _validator(model: Any) -> Any:
 
 
 def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
+    if "msgspec" in sys.modules and (found := read(cls, request, api)) is not None:
+        return found
     data = cls.get_request_data(request, api, path_params)
     if data is None:
         return cls()
