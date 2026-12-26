@@ -200,7 +200,7 @@ def answers(response: Any, view: Callable[[], Any], api: API | None = None, **op
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "_direct", lambda *_: None)
+                patched.setattr(_answering, "_for", lambda *_: None)
             answer = TestClient(api).get("/")
             found.append((answer.status_code, json.loads(answer.content), answer["Content-Type"]))
     return found
@@ -230,7 +230,6 @@ def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
         (Native | None, lambda: books[0]),
         (Annotated[list[Native], Field(max_length=9)], lambda: books),
         ({200: Native, 201: list[Native]}, lambda: Status(201, books)),
-        (Any, lambda: "text"),
     ):
         by_ninja.clear()
         direct, expected = answers(response, view)
@@ -331,6 +330,33 @@ def test_relations_ask_the_database_as_often(books: list[Book], django_assert_nu
         assert client.get("/lazy").json() == found
 
 
+PLAIN: list[tuple[Any, Any, int]] = [
+    (dict, {"a": WHEN, 1: None, "b": [Decimal("1.50"), {"c": float("inf")}]}, 1),
+    (dict[str, int], {"é": 1, "b": 2}, 1),
+    (dict[int, float], {1: 2, 3: float("nan")}, 1),
+    (dict[str, Any], {"schema": Author_(name="Ann")}, 1),
+    (list[str], ["a", '"\u2028<é>'], 1),
+    (list[datetime.datetime], [WHEN], 1),
+    (list[float | None], [1, None, float("-inf")], 1),
+    (str, "text", 1),
+    (int, "12", 1),
+    (float, 1, 1),
+    (bool, True, 1),
+    (Any, [WHEN], 1),
+    (list[int | str], [1, "a"], 2),
+    (dict[str, Author_], {"a": {"name": "Ann"}}, 2),
+    (Annotated[int, Field(lt=9)], 3, 2),
+    ({200: int, 400: str}, 3, 2),
+]
+
+
+@pytest.mark.parametrize(("response", "value", "left"), PLAIN, ids=lambda one: str(one)[:40])
+def test_plain_answers(by_ninja: list[Any], response: Any, value: Any, left: int) -> None:
+    direct, expected = answers(response, lambda: value)
+    assert str(direct) == str(expected)  # nan is not equal to itself
+    assert len(by_ninja) == left
+
+
 @pytest.mark.parametrize("many", [True, False])
 def test_the_same_errors(books: list[Book], many: bool) -> None:
     books[0].title = "x" * 13
@@ -340,7 +366,7 @@ def test_the_same_errors(books: list[Book], many: bool) -> None:
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(_answering, "_direct", lambda *_: None)
+                patched.setattr(_answering, "_for", lambda *_: None)
             with pytest.raises(Exception) as error:
                 TestClient(api).get("/")
         found.append((type(error.value), str(error.value)))

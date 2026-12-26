@@ -10,6 +10,7 @@ with lent():
 
     from ._answering import answer_directly
     from ._asking import ask_directly
+    from ._prefetching import prefetch_lists
     from ._reading import read_directly
     from .asyncdb import atomic, run_sync
     from .context import BaseState
@@ -21,6 +22,7 @@ with lent():
 
 ask_directly()
 read_directly()
+prefetch_lists()
 answer_directly()
 
 if TYPE_CHECKING:

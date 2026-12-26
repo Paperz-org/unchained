@@ -5,7 +5,7 @@ ninja calls Python code for each object, then makes dictionaries, then JSON.
 """
 
 import json
-from functools import cache
+from functools import cache, partial
 from inspect import getattr_static
 from typing import Any, NamedTuple, get_args, get_origin
 
@@ -17,14 +17,16 @@ from django.db.models.fields.related_descriptors import (
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
+from django.db.models.manager import BaseManager
 from django.http import HttpResponse
 from ninja import NinjaAPI, Schema
 from ninja.operation import Operation
 from ninja.renderers import JSONRenderer
 from pydantic import ValidationError
-from pydantic_core import PydanticSerializationError, SchemaSerializer
+from pydantic_core import PydanticSerializationError, SchemaSerializer, SchemaValidator
 
 from ._asking import is_ninja, is_simple, validator
+from ._prefetching import related
 from ._reading import is_column
 
 _ninja: Any = Operation._result_to_response
@@ -48,6 +50,8 @@ def _types(schema: Any) -> set[str]:
             return _types(schema["schema"])
         case "list":
             return _types(schema.get("items_schema", {"type": "any"}))
+        case "dict" if schema.get("keys_schema", {"type": "any"})["type"] == "str":
+            return _types(schema.get("values_schema", {"type": "any"}))
         case "model":
             inside = schema["schema"]
             if inside["type"] != "model-fields" or inside.get("computed_fields"):
@@ -56,8 +60,18 @@ def _types(schema: Any) -> set[str]:
     return {schema["type"]}
 
 
-def _all(manager: Any) -> list[Any]:
-    return list(manager.all())
+def _listed(found: Any) -> list[Any]:
+    return found if type(found) is list else list(found.all())
+
+
+def _list_of(kind: Any, name: str) -> str | None:
+    """An attribute with the related objects, for pydantic to read without a manager for each object."""
+    if getattr(kind, name).related_manager_cls.all is not BaseManager.all:
+        return None
+    attribute = f"_unchained_{name}"
+    if attribute not in vars(kind):
+        setattr(kind, attribute, property(partial(related, attribute=name)))
+    return attribute
 
 
 class _Left(Exception):
@@ -94,13 +108,19 @@ class _Reader:
             raise _Left
         inside = model["schema"]
         fields = {
-            name: {**field, "schema": self.field(field["schema"], kind, field.get("validation_alias", name))}
+            name: self.read(field, kind, field.get("validation_alias", name))
             for name, field in inside["fields"].items()
         }
         # what is used twice is written twice
         return {name: value for name, value in model.items() if name != "ref"} | {
             "schema": {**inside, "fields": fields}
         }
+
+    def read(self, field: Any, kind: Any, name: str) -> Any:
+        read = {**field, "schema": self.field(field["schema"], kind, name)}
+        if isinstance(getattr_static(kind, name, None), ReverseManyToOneDescriptor) and (found := _list_of(kind, name)):
+            read["validation_alias"] = found
+        return read
 
     def field(self, node: Any, kind: Any, name: str) -> Any:
         if is_column(kind, name):
@@ -125,7 +145,7 @@ class _Reader:
         if node["type"] != "list" or "items_schema" not in node or "serialization" in node:
             raise _Left
         items = {**node, "items_schema": self.object(node["items_schema"], kind)}
-        return {"type": "function-before", "function": {"type": "no-info", "function": _all}, "schema": items}
+        return {"type": "function-before", "function": {"type": "no-info", "function": _listed}, "schema": items}
 
 
 @cache
@@ -168,48 +188,90 @@ def _is_usual(api: Any, renderer: Any) -> bool:
     )
 
 
+#: What pydantic treats alike whether ninja is there or not.
+_PLAIN = {"any", "bool", "date", "datetime", "decimal", "float", "int", "none", "str", "time", "timedelta", "uuid"}
+
+
+def _is_plain(schema: Any) -> bool:
+    if "serialization" in schema:
+        return False
+    inside = [schema[name] for name in ("schema", "items_schema", "keys_schema", "values_schema") if name in schema]
+    return schema["type"] in _PLAIN | {"nullable", "list", "dict"} and all(map(_is_plain, inside))
+
+
+@cache
+def _plain(response_model: Any) -> Direct | None:
+    """For a response declared without a schema: `dict`, `list[int]`, `str`..."""
+    core = response_model.__pydantic_core_schema__
+    while core["type"] != "model":
+        if not is_ninja(core):
+            return None
+        core = core["schema"]
+    schema, config = core["schema"]["fields"]["response"]["schema"], core.get("config")
+    if response_model.model_fields["response"].metadata or not _is_plain(schema):
+        return None
+    types = _types(schema)
+    make: Any = SchemaValidator
+    return Direct(
+        make(schema, config).validate_python, SchemaSerializer(schema, config), types <= _NATIVE, "float" in types
+    )
+
+
+def _for(result: Any, status: Any, model: Any) -> tuple[Any, Direct] | None:
+    """What to write, read once if it is a query, and how."""
+    if not (isinstance(status, int) and isinstance(model, type)):
+        return None
+    if type(result) in (dict, list, str, int, float, bool) and (direct := _plain(model)):
+        return result, direct
+    if not isinstance(result, Model | list | QuerySet):
+        return None
+    declared = _declared(model)
+    if not declared or declared[1] is isinstance(result, Model):
+        return None
+    values: Any = result if isinstance(result, Model) else [*result]
+    kinds: list[Any] = [type(result)] if isinstance(result, Model) else [*{*map(type, values)}]
+    direct = _direct(*declared, kinds[0]) if len(kinds) == 1 and issubclass(kinds[0], Model) else None
+    return (values, direct) if direct else None
+
+
 def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpResponse) -> Any:
     models: Any = self.response_models
-    if len(models) == 1 and isinstance(result, Model | list | QuerySet):
-        [(status, model)] = models.items()
-        declared = _declared(model) if isinstance(status, int) and isinstance(model, type) else None
-        if declared and declared[1] is not isinstance(result, Model):
-            values: Any = result if isinstance(result, Model) else [*result]
-            kinds: list[Any] = [type(result)] if isinstance(result, Model) else [*{*map(type, values)}]
-            direct = _direct(*declared, kinds[0]) if len(kinds) == 1 and issubclass(kinds[0], Model) else None
-            if direct:
-                context = {"request": request, "response_status": status}
-                options = {
-                    "by_alias": self.by_alias,
-                    "exclude_unset": self.exclude_unset,
-                    "exclude_defaults": self.exclude_defaults,
-                    "exclude_none": self.exclude_none,
-                    "context": context,
-                }
-                renderer: Any = self.api.renderer
-                usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
-                to_json = (
-                    direct.native
-                    and usual(type(self.api), type(renderer))
-                    and not renderer.json_dumps_params
-                    and temporal_response.charset == "utf-8"
-                )
-                try:
-                    valid = direct.validate(values, context=context)
-                    content = direct.serializer.to_json(valid, **options) if to_json else None
-                    # a null may be an infinite number, that `json` writes
-                    if content is None or (direct.floats and b"null" in content):
-                        to_json = False
-                        content = direct.serializer.to_python(valid, **options)
-                except (ValidationError, PydanticSerializationError):
-                    pass  # ninja's error is the one that is known
-                else:
-                    temporal_response.status_code = status
-                    if not to_json:
-                        return self.api.create_response(request, content, temporal_response=temporal_response)
-                    temporal_response.content = content
-                    return temporal_response
-    return _ninja(self, request, result, temporal_response)
+    [(status, model), *others] = models.items()
+    found = None if others else _for(result, status, model)
+    if not found:
+        return _ninja(self, request, result, temporal_response)
+    values, direct = found
+    context = {"request": request, "response_status": status}
+    options = {
+        "by_alias": self.by_alias,
+        "exclude_unset": self.exclude_unset,
+        "exclude_defaults": self.exclude_defaults,
+        "exclude_none": self.exclude_none,
+        "context": context,
+    }
+    renderer: Any = self.api.renderer
+    usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
+    to_json = (
+        direct.native
+        and usual(type(self.api), type(renderer))
+        and not renderer.json_dumps_params
+        and temporal_response.charset == "utf-8"
+    )
+    try:
+        valid = direct.validate(values, context=context)
+        content = direct.serializer.to_json(valid, **options) if to_json else None
+        # a null may be an infinite number, that `json` writes
+        if content is None or (direct.floats and b"null" in content):
+            to_json = False
+            content = direct.serializer.to_python(valid, **options)
+    except (ValidationError, PydanticSerializationError):
+        # ninja's error is the one that is known
+        return _ninja(self, request, result, temporal_response)
+    temporal_response.status_code = status
+    if not to_json:
+        return self.api.create_response(request, content, temporal_response=temporal_response)
+    temporal_response.content = content
+    return temporal_response
 
 
 def answer_directly() -> None:
