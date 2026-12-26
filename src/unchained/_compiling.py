@@ -13,9 +13,10 @@ from typing import Any, NamedTuple
 from django.db.models import lookups
 from django.db.models.expressions import Col
 from django.db.models.fields import related_lookups
-from django.db.models.sql.compiler import SQLCompiler
+from django.db.models.sql.compiler import SQLCompiler, SQLInsertCompiler
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
+from django.db.models.sql.subqueries import InsertQuery
 from django.db.models.sql.where import WhereNode
 
 _compiler: Any = SQLCompiler
@@ -230,5 +231,65 @@ def _same(one: Any, other: Any) -> bool:
     )
 
 
+# `INSERT`: the values are those of the object, in the order of the fields
+
+_inserter: Any = SQLInsertCompiler
+_django_insert: Any = _inserter.as_sql
+
+_inserted: dict[Any, tuple[str, Any] | None] = {}
+
+
+def _insert_key(compiler: Any) -> Any:
+    connection, query = compiler.connection, compiler.query
+    exact: Any = InsertQuery
+    if (
+        type(query) is not exact
+        or len(query.objs) != 1
+        or not query.fields
+        or query.on_conflict is not None
+        or connection.vendor == "oracle"  # it changes the values with `modify_insert_params`
+    ):
+        return None, []
+    kept = [connection.settings_dict, query.model, *query.fields, *(compiler.returning_fields or ())]
+    key = type(compiler), connection.alias, query.get_meta().db_table, len(query.fields), tuple(map(id, kept))
+    return key, kept
+
+
+def _insert(self: Any) -> Any:
+    key, kept = _insert_key(self)
+    written = _inserted.get(key, ...) if key else None
+    if written is None:
+        return _django_insert(self)
+    query = self.query
+    fields, (obj,) = query.fields, query.objs
+    # once only: this saves the files, and takes the time of `auto_now`
+    given = [self.pre_save_val(field, obj) for field in fields]
+    plain = not any(hasattr(value, "resolve_expression") for value in given)
+    if plain and written is not ...:
+        values = [self.prepare_value(field, value) for field, value in zip(fields, given, strict=True)]
+        if not any(hasattr(value, "as_sql") for value in values):
+            sql, _ = written
+            self.returning_params = ()
+            return [(sql, tuple(values))]
+    found = dict(zip(map(id, fields), given, strict=True))
+    self.pre_save_val = lambda field, obj: found[id(field)]
+    try:
+        statements = _django_insert(self)
+    finally:
+        del self.pre_save_val
+    if plain and written is ...:
+        ((sql, params),) = statements
+        values = [self.prepare_value(field, value) for field, value in zip(fields, given, strict=True)]
+        # a field may write more than `%s`: its text can depend on the value
+        usual = not any(hasattr(field, name) for field in fields for name in ("get_placeholder", "get_placeholder_sql"))
+        known = usual and not self.returning_params and _same(params, values)
+        with _writing:
+            if len(_inserted) >= MOST:
+                del _inserted[next(iter(_inserted))]
+            _inserted[key] = (sql, kept) if known else None
+    return statements
+
+
 def write_once() -> None:
     _compiler.as_sql = _write
+    _inserter.as_sql = _insert

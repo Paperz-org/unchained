@@ -11,6 +11,7 @@ with lent():
     from ._answering import answer_directly
     from ._asking import ask_directly
     from ._compiling import write_once
+    from ._describing import describe_once
     from ._prefetching import prefetch_lists
     from ._reading import read_directly
     from ._resolving import resolve_directly
@@ -26,6 +27,7 @@ ask_directly()
 read_directly()
 prefetch_lists()
 write_once()
+describe_once()
 answer_directly()
 resolve_directly()
 
