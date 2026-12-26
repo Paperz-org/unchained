@@ -5,6 +5,7 @@ import pickle
 import threading
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from django.db import connections, models
@@ -226,3 +227,46 @@ def test_a_model_that_sees_what_is_set() -> None:
     [book] = Noted.objects.prefetch_related("tags")[:1]
     assert "_unchained_prefetched" not in seen
     assert type(vars(book)["_prefetched_objects_cache"]) is dict
+
+
+def test_a_key_is_converted_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    author = Author.objects.create(name="Dan")
+    Book.objects.create(title="many", author=author).tags.set(Tag.objects.all())
+    convert, converted = models.UUIDField.get_db_prep_value, []
+
+    def told(self: Any, value: Any, connection: Any, prepared: bool = False) -> Any:
+        converted.append(value)
+        return convert(self, value, connection, prepared)
+
+    found = Book.objects.filter(title="many")
+    monkeypatch.setattr(models.UUIDField, "get_db_prep_value", told)
+    [book] = found.prefetch_related("tags")
+    ours = len(converted)
+    converted.clear()
+    monkeypatch.setattr(_prefetching, "_once", lambda convert, manager: convert)
+    [same] = found.prefetch_related("tags")
+    assert len(converted) - ours == 2  # it has three tags
+    assert names(book.tags.all()) == names(same.tags.all()) == ["b", "a", "c"]
+
+
+@pytest.mark.parametrize("value", [1, None, [1], {"a": 1}])
+def test_any_key_is_converted_as_by_django(value: Any) -> None:
+    class Result:
+        def __init__(self) -> None:
+            self._prefetch_related_val_book_id = value
+
+    results = [Result(), Result()]
+    asked = _prefetching._once(lambda result: [result._prefetch_related_val_book_id], Book(pk=uuid4()).tags)
+    assert [asked(result) for result in results] == [[value], [value]]
+
+
+def test_a_relation_with_several_columns_is_left_to_django() -> None:
+    class Manager:
+        through = Book.tags.through
+        source_field_name = "id"  # not a relation
+
+    def convert(result: Any) -> Any:
+        return result
+
+    assert _prefetching._once(convert, Manager()) is convert
+    assert _prefetching._once(convert, object()) is convert

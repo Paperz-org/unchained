@@ -102,6 +102,28 @@ class Prefetched(dict[str, Any]):
         return dict, (self.copy(),)
 
 
+def _once(convert: Any, manager: Any) -> Any:
+    """What tells the object that a result is for: the same few values come with many results."""
+    try:
+        (field,) = manager.through._meta.get_field(manager.source_field_name).local_related_fields
+    except (AttributeError, ValueError):
+        return convert  # not a relation through a table, or one with several columns
+    name = f"_prefetch_related_val_{field.attname}"
+    known: dict[Any, Any] = {}
+
+    def converted(result: Any) -> Any:
+        value = vars(result).get(name)
+        try:
+            return known[value]
+        except KeyError:
+            found = known[value] = convert(result)
+            return found
+        except TypeError:  # it has no hash
+            return convert(result)
+
+    return converted
+
+
 class _Asking:
     """The manager that finds the related objects, to know where Django would keep them."""
 
@@ -114,7 +136,7 @@ class _Asking:
     def get_prefetch_querysets(self, instances: Any, querysets: Any = None) -> Any:
         found = self.prefetcher.get_prefetch_querysets(instances, querysets)
         self.single, self.name = found[3], found[4]
-        return found
+        return found[0], _once(found[1], self.prefetcher), *found[2:]
 
 
 class _Lookup:
