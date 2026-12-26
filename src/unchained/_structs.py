@@ -14,7 +14,7 @@ from functools import cache, reduce
 from inspect import getattr_static
 from operator import or_
 from types import UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin
 
 from django.db.models import Manager, Model, QuerySet
 from django.db.models.fields.related_descriptors import (
@@ -76,7 +76,7 @@ def _error(error: Exception, value: Any) -> ValidationError:
     """msgspec stops at the first error, and tells where in its text."""
     text, _, path = str(error).partition(" - at `")
     where = [int(index) if index else name or more for name, index, more in _STEP.findall(path)]
-    kind = PydanticCustomError("struct", "{message}", {"message": text})
+    kind = PydanticCustomError("struct", cast(Any, text))
     return ValidationError.from_exception_data("struct", [{"type": kind, "loc": tuple(where), "input": value}])
 
 
@@ -138,7 +138,7 @@ def parameter(given: "Parameter") -> "Parameter":
     """A struct is read from the body, like a schema."""
     if not _has_struct(given.annotation):
         return given
-    annotation = marked(given.annotation)
+    annotation: Any = marked(given.annotation)
     sources = [one for one in (*getattr(annotation, "__metadata__", ()), given.default) if isinstance(one, Param)]
     if any(type(one) is not Body for one in sources):
         raise ConfigError(f"`{given}`: a msgspec struct is for JSON, use a Schema for anything else")

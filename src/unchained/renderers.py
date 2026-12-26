@@ -19,4 +19,5 @@ class MsgspecRenderer(JSONRenderer):
 
 
 #: pydantic may write by itself what it writes alike
-MsgspecRenderer.render.direct = True  # type: ignore[attr-defined]
+_render: Any = MsgspecRenderer.render
+_render.direct = True

@@ -7,7 +7,7 @@ import sys
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -61,6 +61,18 @@ class Limited(msgspec.Struct, rename="camel"):
 class Tree(msgspec.Struct):
     name: str
     children: "list[Tree]" = []
+
+
+class AuthorName(msgspec.Struct):
+    name: str
+
+
+class Optional(msgspec.Struct):
+    author: AuthorName | None = None
+
+
+class InATuple(msgspec.Struct):
+    tags: tuple[Named, ...]
 
 
 class Upper(msgspec.Struct):
@@ -189,10 +201,35 @@ def test_a_struct_with_code_is_read_too(books: list[Book], direct: list[bool]) -
     def upper() -> Upper:
         return books[1]  # type: ignore[return-value]
 
-    assert TestClient(api).get("/upper").json() == {"title": "BOOK 1", "tags": [{"id": 1, "name": "a"}]} | {
-        "tags": [{"id": Tag.objects.get(name="a").id, "name": "a"}]
-    }
+    tag = Tag.objects.get(name="a").pk
+    assert TestClient(api).get("/upper").json() == {"title": "BOOK 1", "tags": [{"id": tag, "name": "a"}]}
     assert direct == [False]
+
+
+def test_what_msgspec_does_not_read_alone(books: list[Book], direct: list[bool]) -> None:
+    """Python code opens the objects: the answer is the same, more slowly."""
+    api = API()
+
+    class Tagged(msgspec.Struct, tag=True):
+        tags: list[Named]
+
+    @api.get("/tagged")
+    def tagged() -> Tagged:
+        return books[2]  # type: ignore[return-value]
+
+    @api.get("/optional")
+    def optional() -> Optional:
+        return books[2]  # type: ignore[return-value]
+
+    @api.get("/tuple")
+    def in_a_tuple() -> InATuple:
+        return books[1]  # type: ignore[return-value]
+
+    client = TestClient(api)
+    assert client.get("/tagged").json() == {"type": "Tagged", "tags": []}
+    assert client.get("/optional").json() == {"author": {"name": "Ann"}}
+    assert [tag["name"] for tag in client.get("/tuple").json()["tags"]] == ["a"]
+    assert direct == [False, True, False]
 
 
 def test_other_answers(direct: list[bool]) -> None:
@@ -317,7 +354,7 @@ def test_wrong_bodies(path: str, body: Any, where: list[Any], message: str) -> N
 
 def test_what_is_not_json() -> None:
     client = TestClient(body_api())
-    answer = client.post("/one", data="{", content_type="application/json")
+    answer = client.post("/one", data=cast(Any, "{"), content_type="application/json")
     assert (answer.status_code, answer.json()) == (400, {"detail": "Cannot parse request body"})
     assert client.post("/one").status_code == 422
 
@@ -413,7 +450,7 @@ def test_the_documentation() -> None:
     assert {ref.rpartition("/")[2] for ref in refs(schema)} <= set(parts)
 
 
-@pytest.mark.parametrize("source", [Query(...), Form(...), Header(...)])
+@pytest.mark.parametrize("source", [Query(...), Form(...), Header()])
 def test_only_json(source: Any) -> None:
     api = API()
     with pytest.raises(ConfigError, match="a msgspec struct is for JSON"):
@@ -427,7 +464,8 @@ def test_options_of_a_schema() -> None:
     with pytest.raises(ConfigError, match="omit_defaults"):
 
         @api.get("/wrong", exclude_none=True)
-        def wrong() -> ItemIn: ...
+        def wrong() -> ItemIn:
+            return ItemIn("a", 1)
 
 
 def test_a_struct_with_a_schema_inside_is_refused() -> None:
@@ -438,7 +476,8 @@ def test_a_struct_with_a_schema_inside_is_refused() -> None:
     with pytest.raises(TypeError, match="NamedSchema"):
 
         @api.get("/wrong")
-        def wrong() -> Odd: ...
+        def wrong() -> Odd:
+            return Odd(NamedSchema(id=1, name="a"))
 
 
 def test_the_renderer(books: list[Book]) -> None:

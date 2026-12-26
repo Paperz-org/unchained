@@ -83,6 +83,7 @@ nav:
   - CRUD: crud.md
   - Settings, state and lifespan: app.md
   - Database: database.md
+  - Faster JSON: msgspec.md
   - Commands: commands.md
   - Django apps and deployment: project.md
   - Testing: testing.md
