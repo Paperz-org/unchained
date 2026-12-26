@@ -663,7 +663,7 @@ async def test_statements_that_the_server_no_longer_has(query: str) -> None:
     await run_sync(lambda: connection.cursor().execute(query))
     assert await names() == ["1"]
     # without a word to us
-    await run_sync(lambda: connection.cursor().execute(f"do $$ begin execute '{query}'; end $$"))
+    await run_sync(lambda: connection.cursor().execute("do $$ begin execute 'deallocate all'; end $$"))
     assert await names() == ["1"]
 
 
