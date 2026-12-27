@@ -21,8 +21,8 @@ from django.http import HttpRequest
 from ninja import Status
 from ninja.errors import ConfigError
 
-from . import _rows as rows
 from . import _structs as structs
+from ._answers import views as answers
 from .asyncdb import run_sync
 from .custom import BaseCustom
 from .request import as_request
@@ -196,8 +196,8 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
-def _read(result: Any, kind: Any) -> Any:
-    return rows.read(result, kind) if rows.can_read(result, kind) else result
+def _read(result: Any, declared: answers.Declared) -> Any:
+    return answers.rows(result, plan) if (plan := answers.plan(result, declared)) else result
 
 
 def _unread(result: Any) -> list[Any]:
@@ -208,11 +208,11 @@ def _unread(result: Any) -> list[Any]:
     return [found for found in every if isinstance(found, (QuerySet, RawQuerySet))]
 
 
-def injectable(view: Call, is_paginated: bool = False, kind: Any = None) -> Call:
+def injectable(view: Call, is_paginated: bool = False, declared: answers.Declared = answers.NOTHING) -> Call:
     """
     The view as ninja calls it: `view(request, **everything parsed from the request)`.
 
-    `kind` is what it answers a list of, if it does.
+    `declared` is what it answers lists of.
     """
     if hasattr(view, "_injected"):
         return view
@@ -249,8 +249,8 @@ def injectable(view: Call, is_paginated: bool = False, kind: Any = None) -> Call
 
         async def answered(arguments: dict[str, Any]) -> Any:
             result = await _acall(view, arguments)
-            if rows.can_read(result, kind):
-                return await run_sync(rows.read, result, kind)
+            if plan := answers.plan(result, declared):
+                return await run_sync(answers.rows, result, plan)
             if not is_paginated:  # else only a page is read
                 for found in _unread(result):
                     await run_sync(bool, found)
@@ -269,9 +269,9 @@ def injectable(view: Call, is_paginated: bool = False, kind: Any = None) -> Call
 
         def answer(request: HttpRequest, **values: Any) -> Any:
             if not injected:
-                return _read(view(**_Asked(view, request, values).given(_needs(view))), kind)
+                return _read(view(**_Asked(view, request, values).given(_needs(view))), declared)
             with _resolved(view, request, values) as arguments:
-                return _read(view(**arguments), kind)
+                return _read(view(**arguments), declared)
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = answer

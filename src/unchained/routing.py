@@ -19,8 +19,8 @@ from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
 
 from . import _patches
-from . import _rows as rows
 from . import _structs as structs
+from ._answers import views as answers
 from ._writing import ordinary
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
@@ -141,8 +141,8 @@ class Router(Routes, ninja.Router):
         if options.get("response", NOT_SET) is NOT_SET:
             options["response"] = _returned(view_func)
         options["response"] = structs.response(options["response"], options)
-        kind = rows.listed(options["response"])
-        super().add_api_operation(path, methods, injectable(view_func, kind=kind), **options)
+        declared = answers.declared(options["response"])
+        super().add_api_operation(path, methods, injectable(view_func, declared=declared), **options)
 
 
 class Encoder(NinjaJSONEncoder):

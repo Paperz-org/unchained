@@ -207,7 +207,7 @@ def test_a_struct_with_code_is_read_too(books: list[Book], direct: list[bool]) -
 
     tag = Tag.objects.get(name="a").pk
     assert TestClient(api).get("/upper").json() == {"title": "BOOK 1", "tags": [{"id": tag, "name": "a"}]}
-    assert direct == [False]
+    assert direct == [True]
 
 
 def test_what_msgspec_does_not_read_alone(books: list[Book], direct: list[bool]) -> None:

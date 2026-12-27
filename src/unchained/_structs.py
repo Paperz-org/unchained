@@ -11,19 +11,11 @@ msgspec is imported once a view uses it: without a struct, nothing here runs.
 import re
 import sys
 from functools import cache, reduce
-from inspect import getattr_static
 from operator import or_
 from types import UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin
 
 from django.db.models import Manager, Model, QuerySet
-from django.db.models.fields.related_descriptors import (
-    ForwardManyToOneDescriptor,
-    ForwardOneToOneDescriptor,
-    ManyToManyDescriptor,
-    ReverseManyToOneDescriptor,
-    ReverseOneToOneDescriptor,
-)
 from ninja.errors import ConfigError
 from ninja.params.models import Body, Param
 from ninja.parser import Parser
@@ -31,8 +23,8 @@ from ninja.streaming import _StreamAlias
 from pydantic import ValidationError
 from pydantic_core import PydanticCustomError, core_schema
 
+from ._answers.plans import Plan, Rows, dictionaries, relation
 from ._patches.django.models import is_column
-from ._patches.django.prefetch import list_of
 
 if TYPE_CHECKING:
     from inspect import Parameter
@@ -197,72 +189,48 @@ def read(model: Any, request: Any, api: Any) -> Any:
 
 
 class _Left(Exception):
-    """What msgspec cannot read by itself in an object of Django."""
+    """What msgspec cannot read by itself in a dictionary."""
 
 
-def _reader(kind: Any, model: Any, above: tuple[Any, ...] = ()) -> Any:
-    """`kind`, or a struct that writes the same and reads related objects without a manager for each."""
+def _planned(kind: Any, model: Any, above: tuple[Any, ...] = ()) -> Plan:
     import msgspec
 
     config = kind.__struct_config__
-    if kind in above:
+    if kind in above or config.tag is not None or config.array_like:
         raise _Left
-    fields: list[Any] = []
-    names: dict[str, str] = {}
-    is_same = True
+    read: list[tuple[str, str]] = []
+    ones: list[tuple[str, str, Plan]] = []
+    many: list[tuple[str, str, Plan]] = []
     for field in msgspec.structs.fields(kind):
-        name, declared = field.name, field.type
-        relation: Any = None if is_column(model, name) else getattr_static(model, name, None)
-        if isinstance(relation, ReverseManyToOneDescriptor):
-            related: Any = relation.rel
-            if isinstance(relation, ManyToManyDescriptor) and not relation.reverse:
-                related = related.model
-            else:
-                related = related.related_model
-            if get_origin(declared) is not list or not is_struct(get_args(declared)[0]):
-                raise _Left
-            if not (attribute := list_of(model, name)):
-                raise _Left
-            inside: Any = _reader(get_args(declared)[0], related, (*above, kind))
-            name, declared, is_same = attribute, list[inside], False
-        elif type(relation) in (ForwardManyToOneDescriptor, ForwardOneToOneDescriptor, ReverseOneToOneDescriptor):
-            is_reverse = type(relation) is ReverseOneToOneDescriptor
-            related = relation.related.related_model if is_reverse else relation.field.remote_field.model
-            choices = [one for one in (get_args(declared) or (declared,)) if one is not type(None)]
-            if len(choices) != 1 or not is_struct(choices[0]):
-                raise _Left
-            inside = _reader(choices[0], related, (*above, kind))
-            if inside is not choices[0]:
-                declared, is_same = (inside | None if get_args(declared) else inside), False
-        names[name] = field.encode_name
-        if field.default is not msgspec.NODEFAULT:
-            fields.append((name, declared, field.default))
-        elif field.default_factory is not msgspec.NODEFAULT:
-            fields.append((name, declared, msgspec.field(default_factory=field.default_factory)))
-        else:
-            fields.append((name, declared))
-    if is_same:
-        return kind
-    if hasattr(kind, "__post_init__") or config.tag is not None or config.array_like:
-        raise _Left
-    return msgspec.defstruct(kind.__name__, fields, rename=names, omit_defaults=config.omit_defaults, kw_only=True)
+        name, key = field.name, field.encode_name
+        if is_column(model, name):
+            read.append((key, name))
+            continue
+        if not (found := relation(model, name)):
+            raise _Left
+        target, is_list = found
+        choices = [one for one in (get_args(field.type) or (field.type,)) if one is not type(None)]
+        if len(choices) != 1 or not is_struct(choices[0]) or is_list is not (get_origin(field.type) is list):
+            raise _Left
+        (many if is_list else ones).append((key, name, _planned(choices[0], target, (*above, kind))))
+    return Plan(model, tuple(read), tuple(ones), tuple(many))
+
+
+@cache
+def planned(kind: Any, model: Any) -> Plan | None:
+    """What a struct reads of a model."""
+    if not is_struct(kind):
+        return None
+    try:
+        return _planned(kind, model)
+    except _Left:
+        return None
 
 
 @cache
 def _written(model: Any) -> tuple[Any, bool] | None:
     fields = getattr(model, "model_fields", None)  # else ninja has nothing to check
     return _alone(fields["response"]) if fields else None
-
-
-@cache
-def _converted(kind: Any, many: bool, model: Any) -> Any:
-    """What to make of the answer before it is written."""
-    if issubclass(model, Model):
-        try:
-            kind = _reader(kind, model)
-        except _Left:
-            return None
-    return list[kind] if many else kind
 
 
 @cache
@@ -277,21 +245,26 @@ def write(model: Any, result: Any) -> bytes | None:
     if not (found := _written(model)):
         return None
     kind, many = found
-    if many:
+    if type(result) is Rows:
+        one = result.model
+    elif many:
         if not isinstance(result, list | QuerySet):
             return None
         result = result if type(result) is list else [*result]
         kinds = {*map(type, result)}
         if len(kinds) > 1:
             return None
-        one: Any = kinds.pop() if kinds else dict
+        one = kinds.pop() if kinds else dict
     else:
         one = type(result)
-    if (into := _converted(kind, many, one)) is None:
+    plan = planned(kind, one) if issubclass(one, Model) else None
+    if issubclass(one, Model) and not plan:
         return None
     convert, encode, wrong = _tools()
     try:
-        content: bytes = encode(convert(result, into, from_attributes=True, str_keys=True))
-    except wrong:
+        data = dictionaries(result, plan) if plan else result
+        into: Any = list[kind] if many else kind  # type: ignore[valid-type]
+        content: bytes = encode(convert(data, into, from_attributes=True, str_keys=True))
+    except (AttributeError, wrong):
         return None
     return content

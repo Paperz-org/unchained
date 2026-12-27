@@ -28,6 +28,7 @@ from pydantic import (
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema, Status
+from unchained._answers import schemas, views
 from unchained._patches.django import models as models_patch
 from unchained._patches.ninja import output as output_patch
 from unchained.routing import Encoder, Renderer
@@ -254,7 +255,8 @@ def answers(response: Any, view: Callable[[], Any], api: API | None = None, **op
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(output_patch, "_for", lambda *_: None)
+                patched.setattr(output_patch, "_read", lambda *_: None)
+                patched.setattr(views, "plan", lambda *_: None)
             answer = TestClient(api).get("/")
             found.append((answer.status_code, json.loads(answer.content), answer["Content-Type"]))
     return found
@@ -276,19 +278,20 @@ def test_the_same_as_ninja(books: list[Book], by_ninja: list[Any], schema: Any, 
 
 
 def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
-    for response, view in (
-        (list[Native], lambda: books[:0]),
-        (list[Native], lambda: [books[0], {"title": "a", "in_print": True}]),
-        (list[Native], lambda: Book.objects.values("title", "in_print")),
-        (Native | None, lambda: None),
-        (Native | None, lambda: books[0]),
-        (Annotated[list[Native], Field(max_length=9)], lambda: books),
-        ({200: Native, 201: list[Native]}, lambda: Status(201, books)),
+    for response, view, left in (
+        (list[Native], lambda: books[:0], 2),
+        (list[Native], lambda: [books[0], {"title": "a", "in_print": True}], 2),
+        (list[Native], lambda: Book.objects.values("title", "in_print"), 2),
+        (Native | None, lambda: None, 2),
+        (Native | None, lambda: books[0], 2),
+        (Annotated[list[Native], Field(max_length=9)], lambda: books, 2),
+        ({200: Native, 201: list[Native]}, lambda: Status(201, books), 1),
+        ({200: Native, ...: list[Native]}, lambda: Status(404, books), 1),
     ):
         by_ninja.clear()
         direct, expected = answers(response, view)
         assert direct == expected
-        assert len(by_ninja) == 2
+        assert len(by_ninja) == left
 
 
 @isolate_apps("tests.shelf")
@@ -462,7 +465,7 @@ PLAIN: list[tuple[Any, Any, int]] = [
     (list[int | str], [1, "a"], 2),
     (dict[str, Author_], {"a": {"name": "Ann"}}, 2),
     (Annotated[int, Field(lt=9)], 3, 2),
-    ({200: int, 400: str}, 3, 2),
+    ({200: int, 400: str}, 3, 1),
     (dict[str, Annotated[int, PlainSerializer(str)]], {"a": 3}, 2),
 ]
 
@@ -483,7 +486,7 @@ def test_the_same_errors(books: list[Book], many: bool) -> None:
     for direct in (True, False):
         with pytest.MonkeyPatch.context() as patched:
             if not direct:
-                patched.setattr(output_patch, "_for", lambda *_: None)
+                patched.setattr(output_patch, "_read", lambda *_: None)
             with pytest.raises(Exception) as error:
                 TestClient(api).get("/")
         found.append((type(error.value), str(error.value)))
@@ -703,25 +706,16 @@ def test_an_encoder_of_ones_own_is_made_for_each_answer() -> None:
 
 @pytest.fixture
 def read(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Which way each answer took."""
+    """Whether each answer made an object of its schema."""
     ways: list[str] = []
-    usual: Any = output_patch._for
-
-    def followed(way: str, validate: Any) -> Any:
-        def validated(*asked: Any, **options: Any) -> Any:
-            ways.append(way)
-            return validate(*asked, **options)
-
-        return validated
+    usual: Any = output_patch._read
 
     def found(*asked: Any) -> Any:
-        if (known := usual(*asked)) is None:
-            return None
-        values, direct = known
-        row = direct.row and (followed("row", direct.row[0]), direct.row[1])
-        return values, direct._replace(validate=followed("object", direct.validate), row=row)
+        if known := usual(*asked):
+            ways.append("object" if "ModelValidator" in repr(known[1].validate.__self__) else "row")
+        return known
 
-    monkeypatch.setattr(output_patch, "_for", found)
+    monkeypatch.setattr(output_patch, "_read", found)
     return ways
 
 
@@ -739,7 +733,7 @@ def test_columns_alone_are_read_without_an_object(books: list[Book], read: list[
     assert {*read} == {"row"}
 
 
-@pytest.mark.parametrize("schema", [Written, Computed, Nested])
+@pytest.mark.parametrize("schema", [Written, Computed, NestedWritten])
 def test_what_needs_an_object_has_one(books: list[Book], read: list[str], schema: Any) -> None:
     asked(schema, books[0])
     assert read == ["object"]
@@ -760,7 +754,7 @@ def test_a_column_that_is_not_loaded_is_not_its_default(books: list[Book], read:
 
     found = asked(list[Defaults], Book.objects.defer("title").order_by("id"))
     assert [one["title"] for one in found] == [*Book.objects.order_by("id").values_list("title", flat=True)]
-    assert read == ["row", "object"]
+    assert read == ["row"]
 
 
 @isolate_apps("tests.shelf")
@@ -778,9 +772,9 @@ def test_a_model_or_a_schema_that_does_more_has_its_object() -> None:
         def model_post_init(self, context: Any) -> None:
             self.name += " late"
 
-    direct: Any = output_patch._direct
-    assert direct(Author_, False, Author).row is not None
-    assert direct(Author_, False, Asked).row is None
-    assert direct(Late, False, Author).row is None
+    of_model: Any = schemas._of_model
+    assert "ModelValidator" not in repr(of_model(Author_, Author, False, False).validate.__self__)
+    assert "ModelValidator" in repr(of_model(Late, Author, False, False).validate.__self__)
+    assert asked(Author_, Asked.objects.create(name="bob")) == {"name": "bob"}
     ada = Author.objects.create(name="ada")
     assert asked(Late, ada) == {"name": "ada late"}

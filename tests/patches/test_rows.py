@@ -15,7 +15,8 @@ from django.test.utils import CaptureQueriesContext, isolate_apps
 from pydantic import Field, field_validator
 
 from tests.shelf.models import Author, Book, Scan, Tag
-from unchained import API, Schema, Status, _rows, paginate
+from unchained import API, Schema, Status, paginate
+from unchained._answers import views
 from unchained.testing import TestAsyncClient, TestClient
 
 pytestmark = pytest.mark.django_db
@@ -72,13 +73,14 @@ def books() -> list[Book]:
 @pytest.fixture
 def used(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     seen: list[bool] = []
-    can_read = _rows.can_read
+    plan = views.plan
 
-    def spy(result: Any, kind: Any) -> bool:
-        seen.append(can_read(result, kind))
-        return seen[-1]
+    def spy(result: Any, declared: Any) -> Any:
+        found = plan(result, declared)
+        seen.append(found is not None)
+        return found
 
-    monkeypatch.setattr(_rows, "can_read", spy)
+    monkeypatch.setattr(views, "plan", spy)
     return seen
 
 
@@ -89,7 +91,7 @@ def answers(make: Callable[[], Any], response: Any, **options: Any) -> tuple[Any
     client = TestClient(api)
     found = client.get("/").json()
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_rows, "can_read", lambda *_: False)
+        patch.setattr(views, "plan", lambda *_: None)
         return found, client.get("/").json()
 
 
@@ -186,11 +188,11 @@ class Confusing(msgspec.Struct, rename={"title": "id"}):
     title: str
 
 
-@pytest.mark.parametrize("kind", [Resolved, Strict, Confusing])
-def test_other_schemas_read_objects(books: list[Book], used: list[bool], kind: Any) -> None:
+@pytest.mark.parametrize(("kind", "by_rows"), [(Resolved, False), (Strict, True), (Confusing, True)])
+def test_other_schemas(books: list[Book], used: list[bool], kind: Any, by_rows: bool) -> None:
     rows, objects = answers(lambda: Book.objects.order_by("title"), list[kind])
     assert rows == objects
-    assert used == [False]
+    assert used == [by_rows]
 
 
 def test_files_read_objects(used: list[bool]) -> None:
@@ -311,7 +313,7 @@ def test_other_ways_to_answer(books: list[Book], used: list[bool]) -> None:
     assert len(client.get("/status").json()) == 4
     assert client.get("/any").json() == {"count": 4}
     assert client.get("/pages?limit=2").json()["count"] == 4
-    assert used == [False, False, False]
+    assert used == [True, False, False]
 
 
 @pytest.mark.django_db(transaction=True)
