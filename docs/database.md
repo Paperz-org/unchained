@@ -164,6 +164,11 @@ psycopg is used in async code too when:
 `OPTIONS={"driver": "psycopg"}` or `"asyncpg"` chooses. With a pooler, `"asyncpg"` keeps nothing prepared, and a
 query outside a transaction takes two more trips to the server.
 
+PostgreSQL prepares a query once for each text, and asyncpg keeps the last 100. So that `id__in=[...]` and
+`prefetch_related` have one text for any values, their list is sent as one parameter: the server sees `id = ANY($1)`
+instead of `id IN ($1, $2, $3)`, which means the same, without a limit on the number of values. `str(queryset.query)`
+and `connection.queries` still show `IN`.
+
 When a table changes while the server runs, asyncpg prepares its queries again. One case fails, once for the
 whole process: a query that is not the first of its transaction, with `cached statement plan is invalid`.
 

@@ -74,6 +74,7 @@ default middleware of Django and whitenoise do not say it themselves, so unchain
 | Library | What | Why |
 | --- | --- | --- |
 | Django, asgiref | Where the ORM keeps its connections, and how it runs from async code | To use async drivers without threads: see [Database](database.md) |
+| Django | How `IN` and the ids are written, for asyncpg only | A query has one text for any values: see [Database](database.md#postgresql-drivers) |
 | nanodjango | The globals of its app | To have several apps in one process, for instance in tests |
 | nanodjango | Its plugins for packages that are not installed | They do nothing, and take a fifth of the start |
 

@@ -13,7 +13,7 @@ import datetime
 import decimal
 import uuid
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from functools import wraps
 from threading import Lock
 from typing import Any, NamedTuple
@@ -533,16 +533,18 @@ def _read(self: Any, method: Any, asked: Any) -> list[Any] | None:
         if query.is_sliced or where.connector != AND or where.negated:
             return None
         compiler = query.get_compiler(using=db)
-        reader = _Reader(compiler)
-        key = method, _database(reader), reader.shape(query), _names(query), _asked(asked, values)
-        found = _prepared.get(key, ...)
-        if found is ...:
-            found = _make(_query_of(self, method, asked), db, reader, len(where.children), values)
-            _keep(key, found)
-            if not found:
+        # as when it runs: a compiler can write otherwise what is only for its driver
+        with getattr(compiler, "compiling", nullcontext)():
+            reader = _Reader(compiler)
+            key = method, _database(reader), reader.shape(query), _names(query), _asked(asked, values)
+            found = _prepared.get(key, ...)
+            if found is ...:
+                found = _make(_query_of(self, method, asked), db, reader, len(where.children), values)
+                _keep(key, found)
+                if not found:
+                    return None
+            elif not found or [*map(reader.shape, map(_with, found.leaves, values))] != found.shapes:
                 return None
-        elif not found or [*map(reader.shape, map(_with, found.leaves, values))] != found.shapes:
-            return None
     except Exception:  # noqa: BLE001 - Django meets it again if it is an error
         return None
     compiler.query = found.query

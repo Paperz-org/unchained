@@ -149,6 +149,11 @@ NEEDED = (
         ),
         "The ORM of Django goes to a thread for each query of async code, and has one connection per thread.",
     ),
+    Patch(
+        "..asyncdb.postgresql.base",
+        ("django.db.models.lookups.In.process_rhs", "django.db.models.fields.AutoFieldMixin.get_db_prep_value"),
+        "With asyncpg, PostgreSQL would prepare a query again for each number of values, and each size of a key.",
+    ),
 )
 
 #: Whether the optional ones are wanted

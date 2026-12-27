@@ -1,6 +1,6 @@
 """PostgreSQL, with asyncpg when it is installed, or the async side of psycopg 3."""
 
-from functools import cache
+from functools import cache, wraps
 from importlib import import_module
 from importlib.util import find_spec
 from typing import Any
@@ -8,6 +8,8 @@ from typing import Any
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.postgresql import base
 from django.db.backends.postgresql.psycopg_any import is_psycopg3
+from django.db.models import AutoField, BigAutoField, SmallAutoField, lookups
+from django.db.models.fields import AutoFieldMixin, related_lookups
 from django.utils.functional import cached_property
 
 from ..wrapper import Bridged
@@ -24,17 +26,86 @@ class _Compiled:
     connection: Any
 
     def execute_sql(self, *args: Any, **options: Any) -> Any:
-        self.connection.is_compiled = True
         above: Any = super()
+        connection = self.connection
+        before, connection.is_compiled = connection.is_compiled, True
         try:
             return above.execute_sql(*args, **options)
         finally:
-            self.connection.is_compiled = False
+            connection.is_compiled = before
+
+    def compiling(self) -> "_Compiling":
+        return _Compiling(self.connection)
+
+
+class _Compiling:
+    """What is written meanwhile is for asyncpg only, and not to be shown or run elsewhere."""
+
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    def __enter__(self) -> None:
+        self.before, self.connection.is_compiled = self.connection.is_compiled, True
+
+    def __exit__(self, *_: object) -> None:
+        self.connection.is_compiled = self.before
 
 
 @cache
 def _compiler(kind: type) -> type:
     return type(kind.__name__, (_Compiled, kind), {})
+
+
+class Several(list[Any]):
+    """The values of `IN`, as one parameter: the text of the query is the same for any number of them."""
+
+    def __init__(self, values: Any, is_indexed: bool = False) -> None:
+        super().__init__(values)
+        self.is_indexed = is_indexed
+
+
+#: those whose text is `IN` and what `process_rhs` gives: another one may do anything with it
+_LISTS = {lookups.In, related_lookups.RelatedIn}
+_KEYS = {SmallAutoField: "SmallIntegerField", AutoField: "IntegerField", BigAutoField: "BigIntegerField"}
+
+
+def _write_once() -> None:
+    """With asyncpg, the text of a query does not depend on how many values it has, or how large they are."""
+    lookup: Any = lookups.In
+    field: Any = AutoFieldMixin
+    process, prepare = lookup.process_rhs, field.get_db_prep_value
+
+    @wraps(process)
+    def process_rhs(self: Any, compiler: Any, connection: Any) -> Any:
+        is_compiled = getattr(connection, "is_compiled", False)
+        # one value is an equality, for which PostgreSQL has better plans
+        if not (is_compiled and type(self) in _LISTS and type(self.rhs) is list and len(self.rhs) > 1):
+            return process(self, compiler, connection)
+        connection.is_compiled = False  # the driver finds the type of a list, not of each value
+        try:
+            text, values = process(self, compiler, connection)
+        finally:
+            connection.is_compiled = True
+        if len(values) > 1 and text == f"({', '.join(['%s'] * len(values))})":
+            column = getattr(self.lhs, "target", None)
+            return "%s", (Several(values, bool(column and (column.db_index or column.unique))),)
+        return text, values  # with an expression, or a single value left
+
+    @wraps(prepare)
+    def get_db_prep_value(self: Any, value: Any, connection: Any, prepared: bool = False) -> Any:
+        """Django tells the type of the column for all integers but these."""
+        value = value if prepared else prepare(self, value, connection, prepared)
+        if type(value) is int and getattr(connection, "is_compiled", False) and (kind := _KEYS.get(type(self))):
+            least, most = connection.ops.integer_field_range(kind)
+            if least <= value <= most:  # a larger one is in no row, and not an error
+                return connection.ops.integerfield_type_map[kind](value)
+        return value
+
+    lookup.process_rhs = process_rhs
+    field.get_db_prep_value = get_db_prep_value
+
+
+_write_once()
 
 
 class DatabaseFeatures(psycopg.DatabaseWrapper.features_class):  # type: ignore[misc]
