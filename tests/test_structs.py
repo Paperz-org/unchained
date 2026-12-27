@@ -506,6 +506,38 @@ def test_the_renderer(books: list[Book]) -> None:
     assert client.get("/books").json()[2]["title"] == "Book 2"
 
 
+def test_the_renderer_writes_declared_dictionaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pydantic would take twice as long, and check first what is in them."""
+    api = API(renderer=MsgspecRenderer())
+    moment = datetime.datetime(2026, 1, 1, 1, 1, 1, 123456, tzinfo=datetime.UTC)
+    given: dict[str, Any] = {
+        "plain": {"a": [1, 2.5, None, "\u00e9"], "far": float("inf")},
+        "dates": {"at": moment, "price": Decimal("1.50")},
+        "objects": {"one": Named(1, "a"), "schema": NamedSchema(id=1, name="b")},
+    }
+
+    @api.get("/declared/{name}")
+    def declared(name: str) -> dict[str, Any]:
+        return given[name]  # type: ignore[no-any-return]
+
+    @api.get("/free/{name}")
+    def free(name: str) -> Any:
+        return given[name]
+
+    client = TestClient(api)
+    written = []
+    ordinary = MsgspecRenderer.ordinary
+
+    def seen(self: MsgspecRenderer, data: Any) -> bytes | None:
+        written.append(ordinary(self, data) is not None)
+        return ordinary(self, data)
+
+    monkeypatch.setattr(MsgspecRenderer, "ordinary", seen)
+    for name in ("plain", "dates", "objects"):
+        assert client.get(f"/declared/{name}").content == client.get(f"/free/{name}").content
+    assert written == [True, True, False]  # a schema is for pydantic
+
+
 def test_msgspec_is_optional() -> None:
     code = """
 import sys

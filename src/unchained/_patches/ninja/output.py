@@ -122,7 +122,9 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         content = writer.serializer.to_json(valid, **options) if is_json and writer.is_native else None
         # a null may be an infinite number, that `json` writes
         if content is None or (writer.has_floats and b"null" in content):
-            content = ordinary(valid) if is_json and writer.is_loose else None
+            # a renderer may write data without a schema in its own way
+            write_loose = getattr(self.api.renderer, "ordinary", ordinary)
+            content = write_loose(valid) if is_json and writer.is_loose else None
             if content is None:
                 data = writer.serializer.to_python(valid, **options)
     except (AttributeError, ValidationError, PydanticSerializationError):
