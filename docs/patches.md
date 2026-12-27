@@ -11,7 +11,7 @@ The answers are the same with and without these:
 
 | Library | What | Why |
 | --- | --- | --- |
-| Django | Headers, charsets, hosts | The same few are worked out again for each request |
+| Django | Headers of requests and answers, charsets, hosts | The same few are worked out again for each request |
 | Django | Settings | Each one that is read is first looked for among the methods of the settings |
 | Django | Routes | They are tried one by one: the last of 400 costs more than a query |
 | Django | Forms with files | They are read in small pieces, even when they are whole in memory |
@@ -19,7 +19,7 @@ The answers are the same with and without these:
 | Django | `prefetch_related` | It makes a manager and a query for each object, only to keep a list in them |
 | Django | Objects made from a row | They go through all that `Model(...)` accepts |
 | asgiref | Threads | One is started, then ended, for each request with sync code |
-| django-ninja | What a request sends | It goes through Python code that is there for the objects of Django |
+| django-ninja | What a request sends | It goes through Python code that is there for the objects of Django, and where each parameter goes is worked out again |
 | django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are |
 
@@ -40,6 +40,7 @@ If it is gone, it is ours: please open an issue. The tests of unchained run in t
 | --- | --- | --- |
 | Django, asgiref | Where the ORM keeps its connections, and how it runs from async code | To use async drivers without threads: see [Database](database.md) |
 | nanodjango | The globals of its app | To have several apps in one process, for instance in tests |
+| nanodjango | Its plugins for packages that are not installed | They do nothing, and take a fifth of the start |
 
 The first one is applied by `Unchained`, or by `"unchained.asyncdb"` in `INSTALLED_APPS`.
 

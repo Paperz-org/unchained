@@ -8,19 +8,20 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from inspect import Parameter, Signature
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 from urllib.parse import parse_qsl
 from uuid import UUID
 
 import pytest
-from django.http import QueryDict
-from ninja.params.models import BodyModel, ParamModel
+from django.http import HttpRequest, QueryDict
+from ninja.operation import Operation
+from ninja.params.models import BodyModel, HeaderModel, ParamModel
 from ninja.parser import Parser
 from ninja.schema import DjangoGetter
 from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tests.shelf.models import Author
-from unchained import API, Body, File, Form, Path, Query, Router, Schema, UploadedFile
+from unchained import API, Body, File, Form, Header, Path, Query, Router, Schema, UploadedFile
 from unchained._answers import schemas
 from unchained._patches.django import http as http_patch
 from unchained._patches.ninja import input as input_patch
@@ -145,7 +146,7 @@ BODIES: dict[str, tuple[Any, list[Any]]] = {
 
 
 def by_ninja(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("_validator", "_body"):
+    for name in ("_validator", "_body", "_places"):
         monkeypatch.setattr(input_patch, name, lambda model: None)
 
 
@@ -555,3 +556,110 @@ def test_parameters_that_are_not_sent() -> None:
         ["query", "q"],
         ["query", "limit"],
     ]
+
+
+def _both_ways(kind: Any, request: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    """What a view is given, by unchained then by ninja."""
+    seen: list[Any] = []
+
+    def view(**sent: Any) -> str:
+        seen.append(sent)
+        return ""
+
+    parameters = [Parameter(name, Parameter.KEYWORD_ONLY, annotation=one) for name, one in kind.items()]
+    vars(view)["__signature__"] = Signature(parameters, return_annotation=str)
+    answers = []
+    for ninja in (False, True):
+        with monkeypatch.context() as patched:
+            if ninja:
+                by_ninja(patched)
+                patched.setattr(HeaderModel, "get_request_data", classmethod(input_patch._headers))
+            api = API(urls_namespace="both")
+            api.post("/")(view)
+            answers.append(request(TestClient(api)).content)
+    return (answers[0], seen[: len(seen) // 2]), (answers[1], seen[len(seen) // 2 :])
+
+
+class Inner(Schema):
+    size: int = 1
+
+
+class Search(Schema):
+    q: str
+    tags: list[str] = Field([])
+    inner: Inner | None = None
+
+
+class Also(Schema):
+    page: int = 1
+
+
+@pytest.mark.parametrize("sent", ["", "q=a", "q=a&size=3", "page=2", "q=a&tags=b&tags=c&page=x", "page=2&limit=4&q="])
+def test_parameters_in_objects(sent: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    kinds = {
+        "search": Annotated[Search | None, Query()],
+        "also": Annotated[Also, Query()],
+        "limit": Annotated[int | None, Query()],
+    }
+    ours, ninjas = _both_ways(kinds, lambda client: client.post(f"/?{sent}"), monkeypatch)
+    assert ours == ninjas
+
+
+@pytest.mark.parametrize(
+    "sent", [{}, {"X-Token": "a", "X-Other": "b"}, {"x-token": "é", "CONTENT-TYPE": "text/plain"}, {"X_Token": "a"}]
+)
+def test_headers_are_read_where_django_keeps_them(sent: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    kinds = {
+        "x_token": Annotated[str | None, Header()],
+        "content_type": Annotated[str | None, Header()],
+        "x_other": Annotated[str, Header()],
+    }
+    ours, ninjas = _both_ways(kinds, lambda client: client.post("/", headers=sent), monkeypatch)
+    assert ours == ninjas
+
+
+def test_only_the_headers_that_are_declared_are_read() -> None:
+    class Sent(HeaderModel):
+        __ninja_flatten_map__: ClassVar[Any] = {
+            "x-token": ("token",),
+            "content-length": ("size",),
+            "x_other": ("other",),
+        }
+
+    request = HttpRequest()
+    request.META = {"HTTP_X_TOKEN": "a", "CONTENT_LENGTH": "3", "HTTP_X_OTHER": "b", "HTTP_X_MORE": "c"}
+    found = Sent.get_request_data(request, cast("Any", None), {})
+    assert "headers" not in vars(request)
+    assert found == {"x-token": "a", "content-length": "3", "x_other": "b"}
+    assert found == input_patch._headers(Sent, request, None, {})
+    assert Sent.get_request_data(request, cast("Any", None), {}) == found  # now that Django made its own object
+
+    class Own(HttpRequest):
+        headers = cast("Any", {"x-token": "own"})
+
+    assert Sent.get_request_data(Own(), cast("Any", None), {}) == {"x-token": "own"}
+
+
+def test_when_ninja_reads_the_values_of_an_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in https://github.com/vitalik/django-ninja/pull/1859"""
+    model = Search(q="a")
+    assert input_patch._given(model) is vars(model)
+    assert input_patch._given(Allowing.model_validate({"x": 1, "y": 2})).model_extra == {"y": 2}
+    assert not input_patch._reads_objects()
+    monkeypatch.setattr(Operation, "_get_values", lambda self, data: data.__dict__)
+    assert input_patch._reads_objects()
+    monkeypatch.setattr(input_patch, "_READS_OBJECTS", True)
+    assert input_patch._given(model) is model
+    assert input_patch._given({"q": "a"}).__dict__ == {"q": "a"}
+
+
+def test_an_older_way_to_place_parameters_is_kept() -> None:
+    class Own(ParamModel):
+        __ninja_flatten_map__: ClassVar[Any] = {"a": ("a",)}
+
+        @classmethod
+        def _map_data_path(cls, data: Any, value: Any, path: Any) -> None:
+            data[path[-1]] = "own"
+
+    assert input_patch._places(Own) is None
+    assert input_patch._places(ParamModel) is None

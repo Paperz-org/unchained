@@ -68,6 +68,19 @@ def test_a_server_loads_no_code_formatter(tmp_path: Path) -> None:
     assert probe(tmp_path, script) == []
 
 
+def test_a_plugin_of_nanodjango_is_loaded_with_its_package(tmp_path: Path) -> None:
+    write(tmp_path, "__version__ = '4'", "django_distill/__init__.py")
+    write(tmp_path, "from unchained import Unchained\n\napp = Unchained()")
+    script = """
+    import sys, main
+    from django.conf import settings
+    names = ("django_distill", "django_browser_reload")
+    result = [hasattr(sys.modules[f"nanodjango.contrib.{name}"], "django_pre_setup") for name in names]
+    result.append("django_distill" in settings.INSTALLED_APPS)
+    """
+    assert probe(tmp_path, script) == [True, False, True]
+
+
 def test_unknown_names_are_errors() -> None:
     import unchained
 

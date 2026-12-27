@@ -29,7 +29,11 @@ OPTIONAL = (
     Patch(
         "django.http",
         (
-            "django.http.response.ResponseHeaders._convert_to_charset",
+            "django.http.response.ResponseHeaders.__setitem__",
+            "django.http.response.ResponseHeaders.__contains__",
+            "django.http.response.ResponseHeaders.get",
+            "django.core.handlers.asgi.ASGIHandler.send_response",
+            "django.core.handlers.asgi.ASGIRequest.__init__",
             "django.http.response._charset_from_content_type_re",
             "django.http.request.split_domain_port",
             "django.http.request.QueryDict.appendlist",
@@ -95,7 +99,7 @@ OPTIONAL = (
     ),
     Patch(
         "ninja.input",
-        ("ninja.params.models.ParamModel.resolve",),
+        ("ninja.params.models.ParamModel.resolve", "ninja.params.models.HeaderModel.get_request_data"),
         "What a request sends goes through Python code that is there for the objects of Django.",
     ),
     Patch(

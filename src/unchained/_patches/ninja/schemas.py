@@ -2,14 +2,15 @@
 The objects of Django, read by the schemas of ninja.
 
 ninja wraps each object it validates in a DjangoGetter, here only when it helps. It stays the class that
-other packages import.
+other packages import. Most answers have none, see `unchained._answers`: this is for those left to ninja, and for
+`Schema.model_validate(an_object)`.
 """
 
 from functools import cache
 from typing import Any
 
 from django.db.models import Model
-from ninja.schema import DjangoGetter
+from ninja import schema as ninja_schema
 
 from ..django.models import is_column
 
@@ -35,5 +36,6 @@ def _new(cls: Any, values: Any, schema: Any, context: Any = None) -> Any:
 
 
 def apply() -> None:
-    getter: Any = DjangoGetter
-    getter.__new__ = _new
+    # https://github.com/vitalik/django-ninja/pull/1861 removes it: ninja then does without it by itself
+    if getter := getattr(ninja_schema, "DjangoGetter", None):
+        getter.__new__ = _new
