@@ -13,7 +13,7 @@ from django.db.models.sql.where import WhereNode
 from django.test.utils import register_lookup
 
 from tests.shelf.models import Author, Book, Tag
-from unchained._patches.django import filters as filters_patch
+from unchained._patches.django import queries as queries_patch
 
 ONE, TWO = Book(id=uuid.UUID(int=1)), Book(id=uuid.UUID(int=2))
 DAY = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
@@ -22,7 +22,7 @@ DAY = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
 @pytest.fixture(autouse=True)
 def described(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
     found: dict[Any, Any] = {}
-    monkeypatch.setattr(filters_patch, "_described", found)
+    monkeypatch.setattr(queries_patch, "_prepared", found)
     yield found
 
 
@@ -45,7 +45,9 @@ def result(queryset: Any, how: Any, asked: Any, reuse_all: bool) -> Any:
 
 
 def same(queryset: Any, asked: Any, reuse_all: bool = False) -> None:
-    ours, django = (result(queryset, how, asked, reuse_all) for how in (filters_patch._add_q, filters_patch._django))
+    ours, django = (
+        result(queryset, how, asked, reuse_all) for how in (queries_patch._add_q, queries_patch._django_filter)
+    )
     assert ours == django
 
 
@@ -83,6 +85,21 @@ def test_kept(described: Any, model: Any, asked: Any, reuse_all: bool) -> None:
     assert [bool(one) for one in described.values()] == [True]
 
 
+MORE = [
+    lambda n: ~Q(id=n),
+    lambda n: Q(id=n) | Q(username=str(n)),
+    lambda n: Q(~Q(id=n), Q(username="a") | Q(email="b", groups__name="c"), is_active=True),
+    lambda n: Q(id=n) ^ Q(username="a"),
+]
+
+
+@pytest.mark.parametrize("asked", MORE, ids=range(len(MORE)))
+def test_other_conditions(described: Any, asked: Any) -> None:
+    for number in range(3):
+        same(User.objects.all(), asked(number))
+    assert [bool(one) for one in described.values()] == [True]
+
+
 OTHERS = [
     ({"groups__isnull": True}, {"groups__isnull": False}),
     ({"id": 1}, {"id": "1"}),
@@ -115,9 +132,11 @@ LEFT = [
     Q(nothing=1),
     Q(id__nothing=1),
     Q(groups=ONE),
-    ~Q(id=1),
     Q(id=1) | Q(id=2),
     Q(Q(id=1), Q(id=2)),
+    ~Q(last_login=DAY),
+    Q(Exact(F("id"), 1)),
+    Q(),
 ]
 
 
@@ -126,6 +145,17 @@ def test_left_to_django(described: Any, asked: Any) -> None:
     for _ in range(3):
         same(User.objects.all(), asked)
     assert not any(described.values())
+
+
+def test_one_after_another(described: Any) -> None:
+    """Django drops the condition that is there already."""
+    for one in range(3):
+        for two in range(3):
+            found = User.objects.filter(id=one)
+            same(found, Q(id=two))
+            same(found.filter(id=two), Q(id=1))
+            same(User.objects.filter(Q(id=one) | Q(username="a")), Q(id=two) | Q(username="a"))
+    assert all(described.values())
 
 
 @pytest.mark.parametrize(
@@ -149,13 +179,13 @@ def test_on_a_query_that_has_something(queryset: Any) -> None:
 def test_what_comes_after_changes_nothing_kept(described: Any) -> None:
     def text(add_q: Any) -> str:
         with pytest.MonkeyPatch.context() as patched:
-            patched.setattr(filters_patch._query, "add_q", add_q)
+            patched.setattr(queries_patch._query, "add_q", add_q)
             found = Book.objects.filter(tags__name="a").filter(tags__name="b").exclude(author__name="c")
             return str(found.order_by("author__name").query)
 
     texts = {
         text(add_q)
-        for add_q in (filters_patch._add_q, filters_patch._add_q, filters_patch._add_q, filters_patch._django)
+        for add_q in (queries_patch._add_q, queries_patch._add_q, queries_patch._add_q, queries_patch._django_filter)
     }
     assert len(texts) == 1
 
@@ -185,10 +215,10 @@ def test_a_new_comparison_is_seen(described: Any) -> None:
 
 
 def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, described: Any) -> None:
-    monkeypatch.setattr(filters_patch, "MOST", 2)
+    monkeypatch.setattr(queries_patch, "MOST", 2)
     for name in ("id", "username", "email"):
         same(User.objects.all(), Q(**{name: "1"}))
-    assert [key[-1][-1][0][0] for key in described] == ["username", "email"]
+    assert [key[-1][-1][-1][0][0] for key in described] == ["username", "email"]
 
 
 @pytest.mark.django_db
@@ -203,7 +233,7 @@ def test_related_objects_are_found_with_it(monkeypatch: pytest.MonkeyPatch, desc
 
     expected = [[[f"{number} {n}" for n in range(number)]] for number in range(3)]
     assert names() == expected
-    asked = {key[-1][-1][0][0] for key, kept in described.items() if kept}
+    asked = {key[-1][-1][-1][0][0] for key, kept in described.items() if kept and key[0] == "filter"}
     assert {"author__in", "book__in"} <= asked
-    monkeypatch.setattr(filters_patch, "_django", None)  # all is known by now
+    monkeypatch.setattr(queries_patch, "_django_filter", None)  # all is known by now
     assert names() == expected
