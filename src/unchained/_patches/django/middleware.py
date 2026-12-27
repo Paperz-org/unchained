@@ -1,31 +1,38 @@
 """
-The middleware of Django, without a thread for what cannot block.
+Middleware that says it never waits is run on the event loop. Any can, with `blocks = False`.
 
-Django 5.2 to 6.1 go to a thread for each step of each one. https://code.djangoproject.com/ticket/37177
+Django 5.2 to 6.1 go to a thread for each step of each one, then 6.2 for all of them at once.
+https://code.djangoproject.com/ticket/37177
 """
 
 from collections.abc import Callable
 from functools import partial
-from inspect import iscoroutine
-from typing import Any
+from inspect import iscoroutine, iscoroutinefunction, isfunction
+from typing import TYPE_CHECKING, Any
 
-from asgiref.sync import markcoroutinefunction, sync_to_async
+from asgiref.sync import sync_to_async
+from django import VERSION
 from django.conf import settings
 from django.contrib.messages.storage import default_storage
 from django.core.handlers.exception import response_for_exception
-from django.utils.deprecation import MiddlewareMixin
 from django.utils.functional import SimpleLazyObject, empty
 from django.utils.module_loading import import_string
+
+if TYPE_CHECKING or VERSION < (6, 2):
+    from django.utils.deprecation import MiddlewareMixin
+else:
+    from django.middleware import MiddlewareMixin
 
 
 class Direct:
     """
-    In front of a middleware of Django: its steps are run without a thread, unless they `block`.
+    In front of a middleware that has `blocks`: its steps are run without a thread.
 
     Those that follow each other are run by the first of them, in a loop: the result is that of
     Django, where each calls the next one.
     """
 
+    async_capable = True
     get_response: Any
     #: this one and those after it, then what comes next
     steps: tuple[Any, ...]
@@ -37,16 +44,15 @@ class Direct:
         # Django puts each in a function that turns errors into responses
         following = getattr(get_response, "__wrapped__", None)
         ask, answer = getattr(self, "process_request", None), getattr(self, "process_response", None)
-        blocks = None if type(self).blocks is Direct.blocks else self.blocks
-        step = ask, answer, blocks
+        step = ask, answer, getattr(self, "blocks", None) or None
+        for name in ("process_view", "process_template_response"):
+            # Django runs those that are not async in a thread
+            if (hook := getattr(self, name, None)) and not iscoroutinefunction(hook):
+                setattr(self, name, _as_async(hook))
         if isinstance(following, Direct):
             self.steps, self.after = (step, *following.steps), following.after
         else:
             self.steps, self.after = (step,), get_response
-
-    def blocks(self, request: Any) -> bool:
-        """Whether `process_response` can wait for something."""
-        return False
 
     async def __acall__(self, request: Any) -> Any:
         response, passed = None, 0
@@ -74,17 +80,32 @@ class Direct:
         return response
 
 
+def _as_async(hook: Any) -> Any:
+    async def called(*args: Any, **kwargs: Any) -> Any:
+        return hook(*args, **kwargs)
+
+    return called
+
+
 def _failed(request: Any, error: Exception) -> Any:
     return sync_to_async(response_for_exception, thread_sensitive=False)(request, error)
 
 
-class DirectSession(Direct):
+# What those of Django and whitenoise would say of themselves
+
+
+class Never:
+    blocks = False
+
+
+class Session:
     def blocks(self, request: Any) -> bool:
+        """Before `process_response`, which may save it."""
         session = getattr(request, "session", None)
         return bool(settings.SESSION_SAVE_EVERY_REQUEST or getattr(session, "modified", True))
 
 
-class DirectMessages(Direct):
+class Messages:
     """Makes the messages of a request when they are first used."""
 
     def process_request(self, request: Any) -> None:
@@ -111,7 +132,7 @@ class DirectMessages(Direct):
         )
 
 
-class DirectCsrf(Direct):
+class Csrf(Never):
     async def process_view(self, request: Any, view: Any, args: Any, kwargs: Any) -> Any:
         middleware: Any = super()
         check = middleware.process_view
@@ -120,57 +141,64 @@ class DirectCsrf(Direct):
         return await sync_to_async(check)(request, view, args, kwargs)  # reads the form
 
 
-class DirectWhiteNoise(Direct):
+class WhiteNoise(Never, MiddlewareMixin):
+    """Its files were found when the app started: only one that is sent needs a thread."""
+
     sync_capable = False
-    async_capable = True
     files: dict[str, Any]
     serve: Any
 
     def __init__(self, get_response: Any) -> None:
         super().__init__(get_response)
-        self.get_response = get_response
-        this: Any = self
-        markcoroutinefunction(this)
+        self.get_response = get_response  # whitenoise's own `__init__` was given none
 
     def process_request(self, request: Any) -> Any:
         file = self.files.get(request.path_info)
         return sync_to_async(self.serve)(file, request) if file else None
 
-    async def __call__(self, request: Any) -> Any:
-        return await self.__acall__(request)
+
+def _said_for_others() -> dict[str, type]:
+    found: dict[str, type] = {
+        "django.middleware.security.SecurityMiddleware": Never,
+        "django.contrib.sessions.middleware.SessionMiddleware": Session,
+        "django.middleware.common.CommonMiddleware": Never,
+        "django.contrib.auth.middleware.AuthenticationMiddleware": Never,
+        "django.contrib.messages.middleware.MessageMiddleware": Messages,
+        "django.middleware.clickjacking.XFrameOptionsMiddleware": Never,
+    }
+    if not settings.CSRF_USE_SESSIONS:
+        found["django.middleware.csrf.CsrfViewMiddleware"] = Csrf
+    if not getattr(settings, "WHITENOISE_AUTOREFRESH", settings.DEBUG):  # else it looks for the file at each request
+        found["whitenoise.middleware.WhiteNoiseMiddleware"] = WhiteNoise
+    return found
 
 
-DIRECT: dict[str, type] = {
-    "django.middleware.security.SecurityMiddleware": Direct,
-    "django.contrib.sessions.middleware.SessionMiddleware": DirectSession,
-    "django.middleware.common.CommonMiddleware": Direct,
-    "django.middleware.csrf.CsrfViewMiddleware": DirectCsrf,
-    "django.contrib.auth.middleware.AuthenticationMiddleware": Direct,
-    "django.contrib.messages.middleware.MessageMiddleware": DirectMessages,
-    "django.middleware.clickjacking.XFrameOptionsMiddleware": Direct,
-    "whitenoise.middleware.WhiteNoiseMiddleware": DirectWhiteNoise,
-}
-
-
-def _is_direct(path: str) -> bool:
-    if path.endswith(".CsrfViewMiddleware") and settings.CSRF_USE_SESSIONS:
-        return False
-    if path.endswith(".WhiteNoiseMiddleware") and getattr(settings, "WHITENOISE_AUTOREFRESH", settings.DEBUG):
-        return False  # looks for the file at each request
-    return path in DIRECT
+def _has_steps_only(middleware: Any) -> bool:
+    """Whether `MiddlewareMixin` alone calls the next one, so that its steps can be run in another way."""
+    return (
+        isinstance(middleware, type)
+        and issubclass(middleware, MiddlewareMixin)
+        and all(getattr(middleware, name) is getattr(MiddlewareMixin, name) for name in ("__call__", "__acall__"))
+    )
 
 
 def _is_sync(middleware: Any) -> bool:
     """Whether it only has sync code, which `MiddlewareMixin` alone turns into async code."""
     return (
-        isinstance(middleware, type)
-        and issubclass(middleware, MiddlewareMixin)
-        and middleware.__call__ is MiddlewareMixin.__call__
-        and middleware.__acall__ is MiddlewareMixin.__acall__
+        _has_steps_only(middleware)
         and (hasattr(middleware, "process_request") or hasattr(middleware, "process_response"))
         # one that sets it keeps its choice
         and not any("async_capable" in vars(kind) for kind in middleware.__mro__ if kind is not MiddlewareMixin)
     )
+
+
+def _direct(middleware: Any, said: type | None) -> Any:
+    """The same without a thread, or None when it does not say that it can be."""
+    kind = type(middleware.__name__, (said, middleware), {}) if said else middleware
+    blocks = getattr(kind, "blocks", None)
+    if (blocks is False or isfunction(blocks)) and _has_steps_only(kind):
+        return type(middleware.__name__, (Direct, kind), {})
+    return None
 
 
 def loader(paths: list[str]) -> Callable[[str], Any]:
@@ -178,7 +206,9 @@ def loader(paths: list[str]) -> Callable[[str], Any]:
     How to import the middleware. When none needs a thread, there is none. Otherwise all
     the sync ones are given to Django as such: it goes through them in one trip.
     """
-    others = [import_string(path) for path in paths if not _is_direct(path)]
+    said = _said_for_others()
+    direct = {path: _direct(import_string(path), said.get(path)) for path in paths}
+    others = [import_string(path) for path in paths if not direct[path]]
     if any(_is_sync(other) or not getattr(other, "async_capable", False) for other in others):
 
         def load(path: str) -> Any:
@@ -187,7 +217,6 @@ def loader(paths: list[str]) -> Callable[[str], Any]:
     else:
 
         def load(path: str) -> Any:
-            middleware = import_string(path)
-            return type(middleware.__name__, (DIRECT[path], middleware), {}) if _is_direct(path) else middleware
+            return direct[path] or import_string(path)
 
     return load

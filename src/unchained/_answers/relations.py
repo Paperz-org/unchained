@@ -122,7 +122,8 @@ def completed(asked: Any, kind: Any) -> Any:
         return asked
     is_simple = not (query.distinct or query.group_by or query.select_for_update or settings.DATABASE_ROUTERS)
     can_join = is_simple and query.select_related is not True and query.deferred_loading == (frozenset(), True)
-    joined = (query.select_related or {}) if can_join else None
+    selected: Any = query.select_related or {}
+    joined = selected if can_join else None
     missing = [*_missing(asked.model, tree, _asked(state["_prefetch_related_lookups"]), joined)]
     if joins := [path for path, is_join in missing if is_join]:
         asked = asked.select_related(*joins)

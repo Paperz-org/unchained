@@ -1,8 +1,14 @@
 """Requests answered with and without Django's own ASGI handler: nothing but the threads differs."""
 
+import asyncio
+import threading
 from pathlib import Path
 
+import django as django_
 import pytest
+from asgiref.sync import sync_to_async
+
+from unchained._patches import asgiref as asgiref_patch
 
 from ..servers import UNCHAINED, ok, probe, write
 
@@ -357,6 +363,53 @@ def test_a_request_inside_another_shares_its_thread(folder: Path) -> None:
     assert probe(folder, script, PYTHONWARNINGS="ignore") == [1, 2]
 
 
+def test_a_request_below_sync_code_uses_its_thread(folder: Path) -> None:
+    """As in the tests of Django: the request must see what their transaction wrote."""
+    script = f"""{ASK}
+    import threading
+    from asgiref.sync import async_to_sync
+    main.where.used = []
+    handler = Handler()
+    async_to_sync(ask)(handler, "/api/where", {{}})
+    result = main.where.used == [threading.get_ident()]
+    """
+    assert probe(folder, script, PYTHONWARNINGS="ignore") is True
+
+
+def test_a_thread_still_at_work_is_waited_for() -> None:
+    """The request was cancelled, and its sync code goes on: another request must not share its thread."""
+    going, finish, seen = threading.Event(), threading.Event(), list[str]()
+
+    def work() -> None:
+        going.set()
+        finish.wait()
+        seen.append("done")
+
+    async def request() -> None:
+        async with asgiref_patch.Context():
+            tasks.append(asyncio.create_task(sync_to_async(work)()))
+            while not going.is_set():
+                await asyncio.sleep(0)
+
+    async def all_() -> None:
+        kept = len(asgiref_patch._workers)
+        asked = asyncio.create_task(request())
+        while not going.is_set():
+            await asyncio.sleep(0)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not asked.done()
+        assert len(asgiref_patch._workers) <= kept
+        finish.set()
+        await asked
+        assert seen == ["done"]
+        assert asgiref_patch._workers
+        await tasks[0]
+
+    tasks: list[asyncio.Task[None]] = []
+    asyncio.run(all_())
+
+
 def test_who_listens_to_the_signals_is_called(folder: Path) -> None:
     script = f"""{ASK}
     from django.core.signals import request_finished, request_started
@@ -500,6 +553,9 @@ def test_a_request_leaves_nothing_behind(folder: Path) -> None:
             result.append(asyncio.run(all_(handler)))
     """
     django, ours, django_own, ours_own = probe(folder, script, PYTHONWARNINGS="ignore")
+    if django_.VERSION < (6, 1):  # it closes in another task, which does not see the cache of the view
+        for one in (django, django_own):
+            one[0].append("cache")
     assert ours == django
     assert ours_own == django_own
     assert "own" in ours_own[0] and ours[1:] == [None, True, 0]

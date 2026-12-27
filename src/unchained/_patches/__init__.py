@@ -85,8 +85,8 @@ OPTIONAL = (
     ),
     Patch(
         "asgiref",
-        ("asgiref.sync.SyncToAsync.context_to_thread_executor",),
-        "A thread is started, then ended, for each request with sync code.",
+        ("asgiref.local._CVar.__getattr__",),
+        "A name that a `Local` does not have, as most are, costs the text of an error that no one reads.",
     ),
     Patch(
         "ninja.schemas",

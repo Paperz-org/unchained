@@ -5,13 +5,10 @@ A class that inherits from Django's, for `Unchained` alone: Django's own is left
 a thread to clean the database connections of requests that opened none.
 """
 
-import asyncio
-import builtins
-from collections.abc import Awaitable, Callable
+from contextlib import closing, suppress
 from io import BytesIO
 from threading import RLock
-from types import FunctionType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -19,12 +16,13 @@ from django.core import signals
 from django.core.cache import close_caches
 from django.core.exceptions import RequestAborted
 from django.core.handlers import base as django_base
-from django.core.handlers.asgi import ASGIHandler
+from django.core.handlers.asgi import ASGIHandler, get_script_prefix
 from django.db import close_old_connections, connections, reset_queries
-from django.http.response import HttpResponseBase
+from django.http.response import HttpResponse, HttpResponseBase
+from django.urls import set_script_prefix
 from django.utils.module_loading import import_string
 
-from ..asgiref import Context, Worker, executors, request_context
+from ..asgiref import Context, request_thread
 from .listening import Listening
 from .middleware import loader
 
@@ -48,28 +46,8 @@ def _only_cleans(signal: Any, sender: Any) -> bool:
 
 
 def _is_clean() -> bool:
-    context = request_context()
-    return context is not None and context.is_clean()
-
-
-async def _started(sender: Any, **named: Any) -> Any:
-    if _is_clean() and _only_cleans(signals.request_started, sender):
-        return []
-    return await signals.request_started.asend(sender=sender, **named)
-
-
-def _with(function: Any, **names: Any) -> Any:
-    """`function`, with other globals: Django's code, not a copy of it."""
-    return FunctionType(function.__code__, {**function.__globals__, **names}, function.__name__, function.__defaults__)
-
-
-def _tidy(sender: Any) -> None:
-    """What `request_finished` does when there is no connection."""
-    close_caches()
-    base.reset_urlconf(sender)
-
-
-_close = _with(HttpResponseBase.close, signals=SimpleNamespace(request_finished=SimpleNamespace(send=_tidy)))
+    thread = request_thread()
+    return thread is not None and thread.is_clean()
 
 
 def _opened_nothing(response: Any) -> bool:
@@ -82,33 +60,12 @@ def _opened_nothing(response: Any) -> bool:
     )
 
 
-def _closing(close: Any) -> Callable[[], Awaitable[None]]:
-    response = close.__self__
-
-    async def closed() -> None:
-        if not (_is_clean() and _opened_nothing(response)):
-            await sync_to_async(close)()
-        elif type(response).close is HttpResponseBase.close:
-            _close(response)
-        else:
-            close()
-
-    return closed
-
-
-class RequestProcessed(Exception):
-    """What Django raises once it has answered: it makes this class again for each request."""
-
-
-def _build_class(body: Any, name: str, *bases: Any, **options: Any) -> Any:
-    return RequestProcessed if name == "RequestProcessed" else builtins.__build_class__(body, name, *bases, **options)
-
-
 _loading = RLock()
 
 
 class Handler(ASGIHandler):
     def load_middleware(self, is_async: bool = False) -> None:
+        """That of Django, which takes the middleware from nowhere else than the function it imports them with."""
         with _loading:
             imported = base.import_string
             if imported is not import_string:  # a tool that measures the middleware
@@ -121,7 +78,7 @@ class Handler(ASGIHandler):
 
     def make_view_atomic(self, view: Any) -> Any:
         atomic: Any = super().make_view_atomic(view)
-        if base.iscoroutinefunction(atomic) or (context := request_context()) is None:
+        if base.iscoroutinefunction(atomic) or (thread := request_thread()) is None:
             return atomic
 
         def last(request: Any, *args: Any, **values: Any) -> Any:
@@ -130,8 +87,7 @@ class Handler(ASGIHandler):
             modified = getattr(getattr(request, "session", None), "modified", False)
             if not getattr(response, "streaming", True) and not hasattr(response, "render") and not modified:
                 close_old_connections()
-                if isinstance(worker := executors.get(context), Worker):
-                    worker.cleaned = worker.jobs
+                thread.cleaned = thread.jobs
             return response
 
         return last
@@ -158,15 +114,56 @@ class Handler(ASGIHandler):
 
         return await super().read_body(rest)
 
-    __call__ = _with(ASGIHandler.__call__, ThreadSensitiveContext=Context)
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await super().__call__(scope, receive, send)
+        async with Context():
+            await self.handle(scope, receive, send)
 
-    handle = _with(
-        ASGIHandler.handle,
-        # not in Django 5.2 and 6.0, which use two tasks
-        asyncio=SimpleNamespace(**{**vars(asyncio), "TaskGroup": Listening}),
-        __builtins__={**vars(builtins), "__build_class__": _build_class},
-        sync_to_async=_closing,
-        signals=SimpleNamespace(
-            request_started=SimpleNamespace(asend=_started), request_finished=signals.request_finished
-        ),
-    )
+    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
+        """That of Django 6.1, which has no method for what differs: its signals, its task and its last thread."""
+        try:
+            body = await self.read_body(receive)
+        except RequestAborted:
+            return
+        with closing(body):
+            set_script_prefix(get_script_prefix(scope))
+            if not (_is_clean() and _only_cleans(signals.request_started, type(self))):
+                await signals.request_started.asend(sender=type(self), scope=scope)
+            request, refused = self.create_request(scope, body)
+            if request is None:
+                body.close()
+                await self.send_response(cast(HttpResponse, refused), send)
+                return await self._close(refused)
+            response = None
+            try:
+                try:
+                    async with Listening() as client:
+                        client.create_task(self.listen_for_disconnect(receive))
+                        response = await self.run_get_response(request)
+                        await self.send_response(response, send)
+                except* RequestAborted:
+                    pass
+            except BaseExceptionGroup as errors:
+                if len(errors.exceptions) == 1:
+                    raise errors.exceptions[0]  # noqa: B904 - as Django does
+                raise
+            if response is None:
+                await signals.request_finished.asend(sender=type(self))
+            else:
+                await self._close(response)
+
+    async def _close(self, response: Any) -> None:
+        if not (_is_clean() and _opened_nothing(response)):
+            await sync_to_async(response.close)()
+        elif type(response).close is not HttpResponseBase.close:
+            response.close()
+        else:
+            # the same without the signal, whose receivers are known and have no connection to close
+            for close in response._resource_closers:
+                with suppress(Exception):
+                    close()
+            response._resource_closers.clear()
+            response.closed = True
+            close_caches()
+            base.reset_urlconf(type(self))

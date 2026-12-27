@@ -254,7 +254,8 @@ def _related_query(model: Any, name: str, key: Any, keys: list[Any], db: str) ->
     """The query of `prefetch_related` for the objects with these keys, the column that tells whose they are, and how."""
     found: Any = getattr_static(model, name)
     manager = getattr(model.from_db(db, [key], keys[:1]), name)
-    asked = super(type(manager), manager).get_queryset()
+    without_owner: Any = super(type(manager), manager)
+    asked = without_owner.get_queryset()
     asked = asked.using(asked._db or db)
     if type(found) is ManyToManyDescriptor:
         asked, owner_of, owned_by, *_ = manager.get_prefetch_querysets(keys, [asked])
