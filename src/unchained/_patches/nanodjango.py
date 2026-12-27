@@ -7,6 +7,7 @@ next ones share it. Each has its own urls. nanodjango has no types: see the stub
 
 import sys
 from contextlib import contextmanager
+from importlib.util import find_spec
 from threading import RLock
 from types import ModuleType
 
@@ -16,9 +17,13 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from nanodjango import app as internals
 from nanodjango import app_meta
+from nanodjango.hookspecs import get_contrib_plugins
 
-# this plugin only serves nanodjango's `convert`, and loads `black` in each server
-sys.modules.setdefault("nanodjango.contrib.django_ninja", ModuleType("nanodjango.contrib.django_ninja"))
+for _plugin in get_contrib_plugins():
+    # each is named after its package, and does nothing without it. That of ninja, whose package has another name,
+    # only serves nanodjango's `convert`, and loads `black` in each server
+    if find_spec(_plugin.rpartition(".")[2]) is None:
+        sys.modules.setdefault(_plugin, ModuleType(_plugin))
 
 _lock = RLock()
 _missing = object()
