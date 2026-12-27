@@ -620,7 +620,7 @@ def test_headers_are_read_where_django_keeps_them(sent: dict[str, str], monkeypa
 
 def test_only_the_headers_that_are_declared_are_read() -> None:
     class Sent(HeaderModel):
-        __ninja_flatten_map__: ClassVar[Any] = {
+        __ninja_flatten_map__: ClassVar[Any] = {  # type: ignore[misc]
             "x-token": ("token",),
             "content-length": ("size",),
             "x_other": ("other",),
@@ -642,7 +642,7 @@ def test_only_the_headers_that_are_declared_are_read() -> None:
 
 def test_when_ninja_reads_the_values_of_an_object(monkeypatch: pytest.MonkeyPatch) -> None:
     """As in https://github.com/vitalik/django-ninja/pull/1859"""
-    model = Search(q="a")
+    model = Search.model_validate({"q": "a"})
     assert input_patch._given(model) is vars(model)
     assert input_patch._given(Allowing.model_validate({"x": 1, "y": 2})).model_extra == {"y": 2}
     assert not input_patch._reads_objects()

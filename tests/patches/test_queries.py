@@ -2,9 +2,10 @@
 
 import random
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 import pytest
 from django.contrib.auth.models import Permission
@@ -82,30 +83,35 @@ def read(prepared: Any, method: Any) -> list[bool]:
     return [bool(kept) for key, kept in prepared.items() if key[0] is method]
 
 
+def each(ask: Callable[[Any], Any], values: Iterable[Any]) -> list[Callable[[], Any]]:
+    return [partial(ask, value) for value in values]
+
+
 GETS: dict[str, list[Callable[[], Any]]] = {
-    "by key": [lambda n=n: Book.objects.get(id=uuid.UUID(int=n)) for n in (1, 2, 9)],
-    "by the text of a key": [lambda n=n: Book.objects.get(pk=str(uuid.UUID(int=n))) for n in (1, 2, 9)],
-    "by an object": [lambda n=n: Book.objects.get(author=Author.objects.order_by("id")[n]) for n in (1, 2)],
-    "several": [lambda n=n: Book.objects.get(title__startswith=n) for n in ("Book 1", "Book", "x")],
-    "a true value": [lambda n=n: Book.objects.get(in_print=True, title=n) for n in ("Book 1", "Book 2")],
-    "a condition": [lambda n=n: Book.objects.get(Q(title=n) | Q(author__name="x")) for n in ("Book 1", "Book 2")],
-    "not": [lambda n=n: Book.objects.get(~Q(title=n), title__contains="k 1") for n in ("Book 1", "Book 2")],
-    "after filters": [
-        lambda n=n: Book.objects.filter(in_print=True).filter(author__name=f"Author {n}").get(title=f"Book {n}")
-        for n in (1, 2, 0)
-    ],
-    "with its author": [lambda n=n: Book.objects.select_related("author").get(title=f"Book {n}") for n in (1, 2, 9)],
-    "with its tags": [
-        lambda n=n: Book.objects.select_related("author").prefetch_related("tags").get(title=f"Book {n}")
-        for n in (1, 3, 9)
-    ],
-    "some columns": [lambda n=n: Book.objects.only("title").get(title=n) for n in ("Book 1", "Book 2")],
-    "a dictionary": [lambda n=n: Book.objects.values("title", "author__name").get(title=n) for n in ("Book 1", "x")],
-    "a tuple": [lambda n=n: Book.objects.values_list("title", named=True).get(title=n) for n in ("Book 1", "x")],
-    "a value": [lambda n=n: Book.objects.values_list("id", flat=True).get(title=n) for n in ("Book 1", "x")],
-    "of a relation": [lambda n=n: Author.objects.order_by("id")[n].book_set.get(in_print=True) for n in (1, 3, 2)],
-    "of many": [lambda n=n: Book.objects.get(title="Book 3").tags.get(name=n) for n in "abx"],
-    "through a table": [lambda n=n: Tag.objects.get(book__title=f"Book {n}") for n in (1, 2, 0)],
+    "by key": each(lambda n: Book.objects.get(id=uuid.UUID(int=n)), (1, 2, 9)),
+    "by the text of a key": each(lambda n: Book.objects.get(pk=str(uuid.UUID(int=n))), (1, 2, 9)),
+    "by an object": each(lambda n: Book.objects.get(author=Author.objects.order_by("id")[n]), (1, 2)),
+    "several": each(lambda n: Book.objects.get(title__startswith=n), ("Book 1", "Book", "x")),
+    "a true value": each(lambda n: Book.objects.get(in_print=True, title=n), ("Book 1", "Book 2")),
+    "a condition": each(lambda n: Book.objects.get(Q(title=n) | Q(author__name="x")), ("Book 1", "Book 2")),
+    "not": each(lambda n: Book.objects.get(~Q(title=n), title__contains="k 1"), ("Book 1", "Book 2")),
+    "after filters": each(
+        lambda n: Book.objects.filter(in_print=True).filter(author__name=f"Author {n}").get(title=f"Book {n}"),
+        (1, 2, 0),
+    ),
+    "with its author": each(lambda n: Book.objects.select_related("author").get(title=f"Book {n}"), (1, 2, 9)),
+    "with its tags": each(
+        lambda n: Book.objects.select_related("author").prefetch_related("tags").get(title=f"Book {n}"), (1, 3, 9)
+    ),
+    "some columns": each(lambda n: Book.objects.only("title").get(title=n), ("Book 1", "Book 2")),
+    "a dictionary": each(lambda n: Book.objects.values("title", "author__name").get(title=n), ("Book 1", "x")),
+    "a tuple": each(lambda n: Book.objects.values_list("title", named=True).get(title=n), ("Book 1", "x")),
+    "a value": each(lambda n: Book.objects.values_list("id", flat=True).get(title=n), ("Book 1", "x")),
+    "of a relation": each(
+        lambda n: cast("Any", Author.objects.order_by("id")[n]).book_set.get(in_print=True), (1, 3, 2)
+    ),
+    "of many": each(lambda n: Book.objects.get(title="Book 3").tags.get(name=n), "abx"),
+    "through a table": each(lambda n: Tag.objects.get(book__title=f"Book {n}"), (1, 2, 0)),
 }
 
 
@@ -126,7 +132,7 @@ FIRSTS: dict[str, Callable[[], Any]] = {
     "none": lambda: Book.objects.filter(title="x").first(),
     "with relations": lambda: Book.objects.select_related("author").prefetch_related("tags").order_by("-title").first(),
     "a dictionary": lambda: Book.objects.order_by("title").values("title").first(),
-    "of a relation": lambda: Author.objects.order_by("id")[1].book_set.first(),
+    "of a relation": lambda: cast("Any", Author.objects.order_by("id")[1]).book_set.first(),
 }
 
 
@@ -145,7 +151,7 @@ class Loud(QuerySet[Any]):
 class Early(QuerySet[Any]):
     def _fetch_all(self) -> None:
         super()._fetch_all()
-        self._result_cache = self._result_cache[:1]
+        self._result_cache = (self._result_cache or [])[:1]
 
 
 def loaded() -> Any:
@@ -185,19 +191,19 @@ def test_others_are_the_same(ask: Any) -> None:
 
 def test_a_condition_that_is_there_already() -> None:
     for one, two in ((1, 2), (1, 1), (2, 2), (2, 1)):
-        same(lambda one=one, two=two: Book.objects.filter(title=f"Book {one}").get(title=f"Book {two}"))
+        same(partial(lambda a, b: Book.objects.filter(title=f"Book {a}").get(title=f"Book {b}"), one, two))
 
 
 def test_a_list_has_a_text_for_each_length() -> None:
     for numbers in ([1], [1, 2], [2], [9, 8, 7], [1, 1], [3]):
         keys = [uuid.UUID(int=number) for number in numbers]
-        same(lambda keys=keys: Book.objects.get(id__in=keys))
+        same(partial(lambda keys: Book.objects.get(id__in=keys), keys))
 
 
 def test_a_prefetch_of_a_query() -> None:
     for name in "ab":
         asked = Prefetch("tags", Tag.objects.filter(name=name), to_attr="some")
-        same(lambda asked=asked: Book.objects.prefetch_related(asked).get(title="Book 3"))
+        same(partial(lambda asked: Book.objects.prefetch_related(asked).get(title="Book 3"), asked))
 
 
 def test_columns_added_as_a_prefetch_of_django_6_2_does(prepared: Any) -> None:
@@ -205,9 +211,12 @@ def test_columns_added_as_a_prefetch_of_django_6_2_does(prepared: Any) -> None:
     column: Any = Col(through.db_table, through.get_field("book"))
     for number in range(1, 4):
         same(
-            lambda number=number: [
-                *Tag.objects.filter(book__in=[uuid.UUID(int=number)]).annotate(_of=column).order_by("name")
-            ]
+            partial(
+                lambda number: [
+                    *Tag.objects.filter(book__in=[uuid.UUID(int=number)]).annotate(_of=column).order_by("name")
+                ],
+                number,
+            )
         )
     texts = [bool(kept) for key, kept in prepared.items() if key[0] == "text"]
     assert texts == [True]
@@ -219,7 +228,7 @@ def test_no_warning_from_what_leaves_django() -> None:
     for name in ("extra", "extra_select_mask", "extra_order_by"):
         vars(query).pop(name, None)
 
-    class Later(patch._query):  # type: ignore[misc,name-defined]
+    class Later(patch._query):  # type: ignore[misc]
         @property
         def extra(self) -> Any:
             raise AssertionError
@@ -281,7 +290,8 @@ def condition(r: Dice, depth: int = 0) -> Any:
     if depth > 1 or r.shape.random() < 0.6:
         return r.shape.choice(CONDITIONS)(r)
     one, two = condition(r, depth + 1), condition(r, depth + 1)
-    return r.shape.choice([lambda: one & two, lambda: one | two, lambda: ~one, lambda: Q(one, two)])()
+    made: Callable[[], Any] = r.shape.choice([lambda: one & two, lambda: one | two, lambda: ~one, lambda: Q(one, two)])
+    return made()
 
 
 STEPS: list[Callable[[Any, Dice], Any]] = [
