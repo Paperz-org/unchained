@@ -11,7 +11,8 @@ is made for it. SQL written by hand is not, as in `interval %s`: psycopg writes 
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from decimal import Decimal
 from functools import lru_cache
 from importlib import import_module
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from sqlalchemy.dialects.postgresql.psycopg import PGDialectAsync_psycopg
 
 from ..bridge import bridged, wait
 from ..wrapper import Streaming
+from .base import Several
 
 asyncpg: Any = import_module("asyncpg")  # without types, and optional
 
@@ -53,7 +55,9 @@ _OBJECTS = {
     2950: "uuid",
 }
 _TEXTS = {19, 25, 1042, 1043, 3802}  # name, text, char, varchar, jsonb
+_STRINGS = _TEXTS - {3802}
 _NATIVE = {*_OBJECTS, *_TEXTS} - {18}
+_WRITTEN = {*_OBJECTS} - {18, 26, 1083}
 _TIMESTAMPTZ = 1184
 
 #: The options that both drivers have, the others need psycopg.
@@ -143,7 +147,7 @@ def _of_datetime(value: datetime) -> str:
 
 #: The types psycopg says to the server for the objects that asyncpg writes. None is left to the server.
 _CASTS: dict[type, str | Callable[[Any], str | None]] = {
-    type(None): "",
+    type(None): "NULL",
     str: "",
     bool: "::bool",
     int: _of_int,
@@ -158,18 +162,60 @@ _CASTS: dict[type, str | Callable[[Any], str | None]] = {
     timedelta: "::interval",
 }
 
+_INTS = {int, Int2, Int4, Int8}
+#: The types whose values are all of one type for the server.
+_ALIKE = {*_CASTS, Decimal, time} - {type(None)}
+#: The arrays of integers, from the smallest.
+_INTEGERS = {1005: "ANY::int2[]", 1007: "ANY::int4[]", 1016: "ANY::int8[]"}
 
-@lru_cache(4096)
+#: The longest lists for which a plan made for any values is good enough: with an index to find them, and without.
+LONG, SHORT = 1000, 8
+#: What a connection remembers: as many as asyncpg keeps statements.
+MOST = 100
+
+
+def _remember(known: dict[Any, Any], key: Any, value: Any) -> None:
+    """The oldest one leaves."""
+    if key not in known and len(known) >= MOST:
+        del known[next(iter(known))]
+    known[key] = value
+
+
+_places = re.compile("%[%s]")
+
+
+def _spread(query: str, params: Sequence[Any]) -> tuple[str, list[Any]]:
+    """`IN` as Django writes it, with a parameter for each value."""
+    values, found = iter(params), list[Any]()
+
+    def place(match: re.Match[str]) -> str:
+        if match[0] == "%%":
+            return "%%"
+        value = next(values)
+        if type(value) is not Several:
+            found.append(value)
+            return "%s"
+        found.extend(value)
+        return f"({', '.join(['%s'] * len(value))})"
+
+    return _places.sub(place, query), found
+
+
+@lru_cache(1024)
 def _numbered(query: str, casts: tuple[str, ...]) -> str:
-    """`%s::date` as `$1::date`, with the types of the parameters."""
+    """`%s::date` as `$1::date`, with the types of the parameters, and `IN %s` as `= ANY($1)`."""
     parts = _split_query(query.encode())
     if len(parts) - 1 != len(casts):
         raise psycopg.ProgrammingError(
             f"the query has {len(parts) - 1} placeholders but {len(casts)} parameters were passed"
         )
-    found = [
-        f"{part.pre.decode()}${number}{cast}" for number, (part, cast) in enumerate(zip(parts, casts, strict=False), 1)
-    ]
+    found = []
+    for number, (part, cast) in enumerate(zip(parts, casts, strict=False), 1):
+        before = part.pre.decode()
+        if cast.startswith("ANY"):
+            found.append(f"{before.removesuffix('IN ')}= ANY(${number}{cast[3:]})")
+        else:
+            found.append(f"{before}${number}{cast}")
     return "".join(found) + parts[-1].pre.decode()
 
 
@@ -213,7 +259,6 @@ _pieces = re.compile(
 _nothing = re.compile(r"(?:\s|;|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
 
 
-@lru_cache(4096)
 def _word(query: str) -> str:
     found = _first_word.match(query)
     return found[1].lower() if found else ""
@@ -377,12 +422,14 @@ class Connection:
         self.info = Info(real)
         self.is_pooled = is_pooled
         self._version = Connection.version
-        self._known: set[str] = set()
+        self._known: dict[str, None] = {}
+        self._runs: dict[str, int] = {}
         self.autocommit = True
         self.isolation_level: psycopg.IsolationLevel | None = None
         self.timezone: Any = UTC
         self.adapters.register_loader("timestamptz", _DateLoader)
         self._typed: dict[tuple[str, tuple[str, ...]], str] = {}
+        self._texts: dict[str, tuple[tuple[str, ...], str]] = {}
         self._described: dict[Any, tuple[list[Column] | None, list[Any]]] = {}
         read_as_text(real, _OTHERS)
         for kind in (bytes, bytearray, memoryview, psycopg.Binary):
@@ -430,7 +477,7 @@ class Connection:
     # parameters
 
     def _cast(self, value: Any) -> tuple[Any, str]:
-        """A parameter, and the type to tell."""
+        """A parameter, and the type to tell: none for what the server knows better."""
         found = _CASTS.get(type(value))
         if found is _of_datetime and value.tzinfo and self.timezone is not UTC:
             found = None  # both ways are in text, see `use`
@@ -439,33 +486,81 @@ class Connection:
             if type(value) is str and "\x00" in value:
                 raise psycopg.DataError("PostgreSQL text fields cannot contain NUL (0x00) bytes")
             return value, cast
+        if type(value) is Several:
+            return self._cast_all(value)
         dumper = Transformer(self).get_dumper(value, PyFormat.TEXT)
         data = dumper.dump(value)
         text = None if data is None else bytes(data).decode()
-        if not (known := self.adapters.types.get(dumper.oid) if dumper.oid else None):
-            return text, ""
-        name = known.regtype if known.oid == dumper.oid else f"{known.regtype}[]"
-        return text, f"::text::{name}" if known.oid == dumper.oid and dumper.oid in _OBJECTS else f"::{name}"
+        return text, self._named(dumper.oid)
+
+    def _named(self, oid: int) -> str:
+        """The type to tell for a value that is in text."""
+        if not (known := self.adapters.types.get(oid) if oid else None):
+            return ""
+        name = known.regtype if known.oid == oid else f"{known.regtype}[]"
+        return f"::text::{name}" if known.oid == oid and oid in _OBJECTS else f"::{name}"
+
+    def _cast_all(self, values: Several) -> tuple[Any, str]:
+        """
+        An array, which PostgreSQL reads from its text. No type, as for texts, is that of the column.
+
+        `IN` when it cannot be one: the values are of several types, or arrays themselves.
+        """
+        kinds = {*map(type, values)}
+        if all(issubclass(kind, str) for kind in kinds):
+            texts, casts = zip(*map(self._cast, values), strict=True)
+            quoted = '","'.join([text.replace("\\", "\\\\").replace('"', '\\"') for text in texts])
+            return (values, "IN") if any(casts) else (f'{{"{quoted}"}}', "ANY")
+        if kinds <= _INTS:  # of the size of the values, as those that Django writes in a query
+            sizes = [_of_int(value) or "::numeric" for value in (min(values), max(values))]
+            return f"{{{','.join(map(int.__repr__, values))}}}", f"ANY{max(sizes)}[]"
+        kind = kinds.pop()
+        if kinds or kind not in _ALIKE:
+            return values, "IN"
+        if kind is UUID:
+            return f"{{{','.join(map(str, values))}}}", "ANY::uuid[]"
+        if kind is datetime and len({value.tzinfo is None for value in values}) > 1:
+            return values, "IN"
+        text, cast = self._cast([*values])
+        return text, f"ANY{cast}"
 
     async def _bind(self, query: str, params: Any) -> tuple[str, list[Any]]:
         """The query with numbered parameters."""
         bound = [self._cast(value.obj if type(value) is psycopg.Binary else value) for value in params]
-        key = query, tuple(cast for _, cast in bound)
+        key = query, tuple([cast for _, cast in bound])
         found = self._typed.get(key)
         if found is None:
-            found = _numbered(*key)
-            if "" in key[1]:
-                # a text can be for another type, say a date: PostgreSQL reads it, as it does for a literal
-                statement = await self.real._get_statement(found, None)
-                casts = [
-                    f"::text::{_OBJECTS[kind.oid]}" if not cast and kind.oid in _OBJECTS else cast
-                    for cast, kind in zip(key[1], statement._get_parameters(), strict=True)
-                ]
-                found = _numbered(query, tuple(casts))
-            if len(self._typed) > 1000:
-                self._typed.clear()
-            self._typed[key] = found
+            if "IN" in key[1]:
+                return await self._bind(*_spread(query, params))
+            found = await self._text(*key)
+            _remember(self._typed, key, found)
         return found, [value for value, _ in bound]
+
+    async def _text(self, query: str, casts: tuple[str, ...]) -> str:
+        """The query with the types of its parameters. A NULL is of any type: the text can be that of other values."""
+        before, text = self._texts.get(query, (("",) * len(casts), None))
+        if text and all(cast in ("NULL", other) for cast, other in zip(casts, before, strict=True)):
+            return text
+        asked = tuple(["ANY" if cast in _INTEGERS.values() else cast.removeprefix("NULL") for cast in casts])
+        found = _numbered(query, asked)
+        if "" in asked or "ANY" in asked:
+            # a text can be for another type, say a date: PostgreSQL reads it, as it does for a literal
+            statement = await self.real._get_statement(found, None)
+            kinds = [kind.oid for kind in statement._get_parameters()]
+            found = _numbered(query, tuple(map(self._known_as, casts, kinds)))
+        if found == text:
+            casts = tuple([other if cast == "NULL" else cast for cast, other in zip(casts, before, strict=True)])
+        _remember(self._texts, query, (casts, found))
+        return found
+
+    def _known_as(self, cast: str, oid: int) -> str:
+        """The type of a parameter once the server has said which one it expects."""
+        if cast in _INTEGERS.values():  # that of the column when it is large enough, as `IN` does
+            return "ANY" if _INTEGERS.get(oid, "") >= cast else cast
+        if cast == "NULL":  # as the values that asyncpg writes
+            is_text = oid not in _WRITTEN or (oid == _TIMESTAMPTZ and self.timezone is not UTC)
+            return self._named(0 if oid in _STRINGS else oid) if is_text else f"::{_OBJECTS[oid]}"
+        return f"::text::{_OBJECTS[oid]}" if not cast and oid in _OBJECTS else cast
 
     def literal(self, query: Any, params: Any) -> str:
         """The query with its parameters written in it, by psycopg."""
@@ -473,9 +568,11 @@ class Connection:
             query = query.as_string(self)
         if params is None:
             return query.decode() if isinstance(query, bytes) else str(query)
-        written = PostgresClientQuery(Transformer(self))
+        if Several in map(type, params):
+            query, params = _spread(query, params)
+        written: Any = PostgresClientQuery(Transformer(self))
         written.convert(query, params)
-        return written.query.decode()
+        return str(written.query.decode())
 
     # queries
 
@@ -488,8 +585,10 @@ class Connection:
         """The statements prepared so far, which may be for tables as they were before."""
         self.real._drop_local_statement_cache()
         self._typed.clear()
+        self._texts.clear()
         self._described.clear()
         self._known.clear()
+        self._runs.clear()
         self._version = Connection.version
 
     async def _prepared(self, query: str, ask: Callable[[], Awaitable[_Result]]) -> _Result:
@@ -511,9 +610,8 @@ class Connection:
                 await self.real.execute("ROLLBACK")
                 await self.begin()
             return await ask()
-        if len(self._known) > 1000:
-            self._known.clear()
-        self._known.add(query)
+        if query not in self._known:
+            _remember(self._known, query, None)
         return found
 
     async def bound(self, query: str, params: Any) -> _Result:
@@ -522,9 +620,31 @@ class Connection:
             return found
 
         async def ask() -> _Result:
-            return await self.ask(*await self._bind(query, params))
+            text, values = await self._bind(query, params)
+            if "= ANY($" in text:
+                self._plan(text, [one for one in params if type(one) is Several])
+            return await self.ask(text, values)
 
         return await self._prepared(query, ask)
+
+    def _plan(self, query: str, lists: list[Several]) -> None:
+        """
+        Prepare a query again after five runs, which are those that PostgreSQL plans for their values.
+
+        The next ones can have a plan for any values. It counts ten in a list, whatever there are, and compares them one
+        by one with each row, instead of making a table of them. That is as good when an index finds the rows, unless
+        there is a `LIMIT`: PostgreSQL then bets on how soon it finds enough of them.
+        """
+        runs = self._runs.get(query, 0)
+        if runs >= 5 and (
+            " LIMIT " in query or any(len(values) > (LONG if values.is_indexed else SHORT) for values in lists)
+        ):
+            runs, cache = 0, self.real._stmt_cache
+            if entry := cache._entries.get((query, self.real._protocol.get_record_class(), False)):
+                cache._clear_entry_callback(entry)
+                cache._on_entry_expired(entry)
+                self._described.pop(entry._statement, None)
+        _remember(self._runs, query, runs + 1)
 
     async def written(self, query: str, is_constant: bool) -> list[_Result]:
         """What a query that may be several gives."""
@@ -568,9 +688,7 @@ class Connection:
         if described is None:
             described = self._describe(statement)
             if is_cached:
-                if len(self._described) > 1000:
-                    self._described.clear()
-                self._described[statement] = described
+                _remember(self._described, statement, described)
         columns, loads = described
         if columns is None and rows:
             columns = []  # `select` alone gives a row, of nothing

@@ -103,6 +103,8 @@ UNSEEN = {
     *("nanodjango.app_meta._app_module", "nanodjango.app.urlpatterns", "nanodjango.contrib.django_ninja"),
     # it needs the models, too late to compare
     "django.contrib.contenttypes.fields.sync_to_async",
+    # with PostgreSQL only
+    *("django.db.models.lookups.In.process_rhs", "django.db.models.fields.AutoFieldMixin.get_db_prep_value"),
 }
 
 
