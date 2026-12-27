@@ -21,9 +21,9 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, m
 
 from tests.shelf.models import Author
 from unchained import API, Body, File, Form, Path, Query, Router, Schema, UploadedFile
+from unchained._answers import schemas
 from unchained._patches.django import http as http_patch
 from unchained._patches.ninja import input as input_patch
-from unchained._patches.ninja import output as output_patch
 from unchained._patches.ninja.input import _resolve
 from unchained.testing import TestClient
 
@@ -279,7 +279,7 @@ def test_a_schema_that_waits_for_another() -> None:
 @pytest.fixture
 def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """One that cannot make a validator without ninja's code."""
-    caches: list[Any] = [input_patch._validator, input_patch._body, output_patch._direct]
+    caches: list[Any] = [input_patch._validator, input_patch._body, schemas._of_model]
     monkeypatch.setattr(input_patch, "_CAN_REBUILD", False)
     for one in caches:
         one.cache_clear()
