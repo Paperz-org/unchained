@@ -29,7 +29,8 @@ Two of them also change when things happen. A sync stream is sent as it is read,
 gone when an error comes later: Django would have sent nothing but the headers. And passwords are hashed in a thread.
 
 `Unchained` also has its own request handler, a class that inherits from Django's. It goes to a thread only for
-what can block, and keeps its threads for the next requests. Django's own handler is left as it is.
+what can block, and keeps its threads for the next requests. Its requests do not hold themselves, so they leave the
+memory as soon as they are answered. Django's own handler is left as it is.
 
 To know whether a bug comes from one of these, leave them all out:
 

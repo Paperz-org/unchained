@@ -3,6 +3,7 @@
 import inspect
 import re
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy, deepcopy
 from dataclasses import fields, is_dataclass
 from functools import cache
 from http.cookies import SimpleCookie
@@ -13,7 +14,9 @@ from django.db.models import Model, QuerySet
 from django.http import HttpRequest, HttpResponse
 from django.http.response import HttpResponseBase, ResponseHeaders
 from django.utils.text import slugify
+from django.utils.translation import get_language
 from ninja.constants import NOT_SET, NOT_SET_TYPE
+from ninja.openapi.schema import OpenAPISchema
 from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
@@ -191,11 +194,26 @@ class API(Routes, ninja.NinjaAPI):
         options.setdefault("default_router", Router())
         options.setdefault("docs", UnchainedSwagger())
         options.setdefault("renderer", Renderer())
+        #: how the routes were described, for each prefix and language
+        self._described: dict[Any, OpenAPISchema] = {}
         super().__init__(**options)
 
     @property
     def _target(self) -> "API":
         return self
+
+    def get_openapi_schema(self, *, path_prefix: Any = None, path_params: Any = None) -> OpenAPISchema:
+        """ninja's, which takes as long as hundreds of requests, made once: routes no longer change after it."""
+        prefix = self.get_root_path(path_params or {}) if path_prefix is None else path_prefix
+        known = self._described
+        if len(known) > 16:  # the prefix may come from the address
+            known.clear()
+        key = prefix, get_language()
+        if (described := known.get(key)) is None:
+            described = known[key] = super().get_openapi_schema(path_prefix=prefix)
+        schema = copy(described)
+        schema.update(deepcopy({**schema}))  # it is for the one who asks, who may change it
+        return schema
 
     def create_temporal_response(self, request: HttpRequest) -> HttpResponse:
         """ninja's: an empty response for each request, copied instead of made again."""

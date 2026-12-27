@@ -6,17 +6,16 @@ https://code.djangoproject.com/ticket/37177
 """
 
 from collections.abc import Callable
-from functools import partial
 from inspect import iscoroutine, iscoroutinefunction, isfunction
 from typing import TYPE_CHECKING, Any
 
 from asgiref.sync import sync_to_async
 from django import VERSION
 from django.conf import settings
-from django.contrib.messages.storage import default_storage
 from django.core.handlers.exception import response_for_exception
-from django.utils.functional import SimpleLazyObject, empty
 from django.utils.module_loading import import_string
+
+from .requests import gives, was_read
 
 if TYPE_CHECKING or VERSION < (6, 2):
     from django.utils.deprecation import MiddlewareMixin
@@ -98,6 +97,13 @@ class Never:
     blocks = False
 
 
+class Authentication(Never):
+    def process_request(self, request: Any) -> None:
+        if not (hasattr(request, "session") and gives(request, "user", "auser")):
+            middleware: Any = super()
+            middleware.process_request(request)
+
+
 class Session:
     def blocks(self, request: Any) -> bool:
         """Before `process_response`, which may save it."""
@@ -109,27 +115,22 @@ class Messages:
     """Makes the messages of a request when they are first used."""
 
     def process_request(self, request: Any) -> None:
-        if hasattr(request, "session") and settings.MESSAGE_STORAGE.startswith("django.contrib.messages.storage."):
-            request._messages = SimpleLazyObject(partial(default_storage, request))
-        else:
+        is_usual = settings.MESSAGE_STORAGE.startswith("django.contrib.messages.storage.")
+        if not (hasattr(request, "session") and is_usual and gives(request, "_messages")):
             middleware: Any = super()
             middleware.process_request(request)
 
     def process_response(self, request: Any, response: Any) -> Any:
-        if self._unused(request):
+        if not was_read(request, "_messages"):
             return response
         middleware: Any = super()
         return middleware.process_response(request, response)
 
-    def _unused(self, request: Any) -> bool:
-        messages = getattr(request, "_messages", None)
-        return type(messages) is SimpleLazyObject and vars(messages)["_wrapped"] is empty
-
     def blocks(self, request: Any) -> bool:
+        if not was_read(request, "_messages"):
+            return False
         messages = getattr(request, "_messages", None)
-        return not self._unused(request) and bool(
-            getattr(messages, "used", True) or getattr(messages, "added_new", True)
-        )
+        return bool(getattr(messages, "used", True) or getattr(messages, "added_new", True))
 
 
 class Csrf(Never):
@@ -162,7 +163,7 @@ def _said_for_others() -> dict[str, type]:
         "django.middleware.security.SecurityMiddleware": Never,
         "django.contrib.sessions.middleware.SessionMiddleware": Session,
         "django.middleware.common.CommonMiddleware": Never,
-        "django.contrib.auth.middleware.AuthenticationMiddleware": Never,
+        "django.contrib.auth.middleware.AuthenticationMiddleware": Authentication,
         "django.contrib.messages.middleware.MessageMiddleware": Messages,
         "django.middleware.clickjacking.XFrameOptionsMiddleware": Never,
     }

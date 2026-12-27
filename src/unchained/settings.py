@@ -128,6 +128,7 @@ def load(settings: UnchainedSettings | None, given: dict[str, Any]) -> tuple[Unc
     django["INSTALLED_APPS"] = partial(_with_theme, django.get("INSTALLED_APPS"))
     if "DATABASES" in django:
         django["DATABASES"] = partial(_with_async_engines, django["DATABASES"])
+    django["TEMPLATES"] = partial(_with_cache, django.get("TEMPLATES"))
     return settings, django
 
 
@@ -154,6 +155,14 @@ def _with_theme(given: list[str] | Callable[[list[str]], list[str]] | None, defa
         return apps
     changed: Any = given(apps) if callable(given) else given
     return list(changed)
+
+
+def _with_cache(given: Any, default: Any) -> Any:
+    """nanodjango's templates, each compiled once."""
+    for engine in default:
+        options = engine["OPTIONS"]
+        options["loaders"] = [("unchained._templates.Loader", options["loaders"])]
+    return default if given is None else given(default) if callable(given) else given
 
 
 ASYNC_ENGINES = {f"django.db.backends.{name}": f"unchained.asyncdb.{name}" for name in ("postgresql", "mysql")}

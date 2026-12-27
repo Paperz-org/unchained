@@ -2,9 +2,9 @@
 
 from typing import TYPE_CHECKING, Any
 
-from ._settings import lent
+from ._settings import lent, without_tests
 
-with lent():
+with lent(), without_tests():
     from ninja import Field, FilterSchema, ModelSchema, Schema, Status, UploadedFile
     from ninja.errors import HttpError, ValidationError
 

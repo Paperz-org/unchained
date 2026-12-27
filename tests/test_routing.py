@@ -3,7 +3,9 @@ from typing import Annotated, Any
 
 import pytest
 from django.http import HttpRequest, HttpResponse
+from django.utils.translation import override
 from ninja.errors import ConfigError
+from ninja.openapi.schema import OpenAPISchema
 from pydantic import PydanticSchemaGenerationError
 
 from tests.shelf.models import Author
@@ -133,3 +135,36 @@ def test_no_app_yet(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(context, "_apps", [])
     with pytest.raises(ConfigError, match="create one with Unchained"):
         context.get_app(HttpRequest())
+
+
+def test_the_description_is_made_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = API()
+    made: list[str] = []
+    init = OpenAPISchema.__init__
+
+    def seen(self: OpenAPISchema, api: Any, path_prefix: str) -> None:
+        made.append(path_prefix)
+        init(self, api, path_prefix)
+
+    monkeypatch.setattr(OpenAPISchema, "__init__", seen)
+
+    @api.get("/one")
+    def one() -> int:
+        return 1
+
+    first = api.get_openapi_schema(path_prefix="")
+    first["paths"]["/one"]["get"]["summary"] = "changed by the one who asked"
+    second = api.get_openapi_schema(path_prefix="")
+    assert second["paths"]["/one"]["get"]["summary"] == "One"
+    assert (type(second), second.api, made) == (OpenAPISchema, api, [""])
+
+    assert "/v2/one" in api.get_openapi_schema(path_prefix="v2")["paths"]
+    with override("fr"):
+        api.get_openapi_schema(path_prefix="")
+    assert made == ["", "v2", ""]
+
+    with pytest.raises(ConfigError, match="frozen"):  # by ninja: what is described does not change
+        api.get("/two")(one)
+    for tenant in range(100):  # a prefix may come from the address
+        api.get_openapi_schema(path_prefix=f"{tenant}")
+    assert len(api._described) < 20

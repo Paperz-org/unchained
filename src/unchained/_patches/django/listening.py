@@ -43,6 +43,8 @@ class Listening:
         else:
             self.start.cancel()
             self.listen.close()
+        # each knows the other: all that they hold would wait for the garbage collector
+        del self.task, self.start, self.listen
         left = self.error if self.error and not answering.uncancel() else None
         if isinstance(error, asyncio.CancelledError):
             error = None

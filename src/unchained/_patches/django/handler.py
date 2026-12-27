@@ -25,6 +25,7 @@ from django.utils.module_loading import import_string
 from ..asgiref import Context, request_thread
 from .listening import Listening
 from .middleware import loader
+from .requests import Request
 
 base: Any = django_base  # its stubs lack what is used here
 
@@ -64,6 +65,8 @@ _loading = RLock()
 
 
 class Handler(ASGIHandler):
+    request_class = Request
+
     def load_middleware(self, is_async: bool = False) -> None:
         """That of Django, which takes the middleware from nowhere else than the function it imports them with."""
         with _loading:
