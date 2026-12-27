@@ -13,7 +13,7 @@ from ninja.pagination import LimitOffsetPagination, PageNumberPagination
 from tests.shelf.models import Author
 from unchained import _patches
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.filterwarnings("error:Pydantic serializer warnings")]
 _patches.apply(_patches.PAGINATION)
 
 

@@ -35,7 +35,7 @@ from unchained._patches.ninja import output as output_patch
 from unchained.routing import Encoder, Renderer
 from unchained.testing import TestClient
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.filterwarnings("error:Pydantic serializer warnings")]
 
 
 class Native(Schema):
@@ -334,7 +334,6 @@ def test_pages(books: list[Book], by_ninja: list[Any], options: dict[str, Any]) 
         (PageOf, lambda: {"items": Book.objects.order_by("title"), "count": 3}, 1),
         (PageOf, lambda: {"items": [*books], "count": 3, "more": None, "other": 1}, 1),
         (PageOf, lambda: {"items": Book.objects.none(), "count": 0}, 2),
-        (PageOf, lambda: {"items": [books[0], books[0].author], "count": 1}, 2),
         (TwoLists, lambda: {"books": books, "authors": people}, 1),
         (Counted, lambda: {"items": books, "count": 1}, 2),
         (Resolved, lambda: {"items": books, "count": 1}, 2),
@@ -343,8 +342,9 @@ def test_pages(books: list[Book], by_ninja: list[Any], options: dict[str, Any]) 
         direct, expected = answers(response, view, **options)
         assert direct == expected
         assert len(by_ninja) == left, response
-    with pytest.raises(ValidationError, match="response.count"):
-        answers(PageOf, lambda: {"items": books, "count": "x"})
+    for wrong in ({"items": books, "count": "x"}, {"items": [books[0], books[0].author], "count": 1}):
+        with pytest.raises(ValidationError, match="NinjaResponseSchema"):
+            answers(PageOf, lambda wrong=wrong: wrong)
 
 
 @isolate_apps("tests.shelf")

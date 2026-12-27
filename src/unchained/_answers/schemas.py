@@ -156,9 +156,12 @@ def _writer(core: Any, plan: Plan | None, config: Any = None) -> Writer | None:
     validate = validator(core) if has_objects else make(core, config).validate_python
     if validate is None:
         return None
+    write: Any = SchemaSerializer
+    # else pydantic takes the one that a class already has, which expects objects inside
+    serializer = write(core, config, _use_prebuilt=False) if has_objects else write(core, config)
     types = _types(core)
     is_loose = plan is None and not types.isdisjoint({"any", "dict"})
-    return Writer(plan, validate, SchemaSerializer(core, config), types <= _NATIVE, "float" in types, is_loose)
+    return Writer(plan, validate, serializer, types <= _NATIVE, "float" in types, is_loose)
 
 
 def _declared(kind: Any) -> bool:

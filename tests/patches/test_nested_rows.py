@@ -18,7 +18,7 @@ from unchained import API, Schema
 from unchained._answers import views
 from unchained.testing import TestClient
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.filterwarnings("error:Pydantic serializer warnings")]
 
 
 class Named(Schema):
