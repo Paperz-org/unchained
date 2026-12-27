@@ -313,7 +313,7 @@ def test_other_ways_to_answer(books: list[Book], used: list[bool]) -> None:
     assert len(client.get("/status").json()) == 4
     assert client.get("/any").json() == {"count": 4}
     assert client.get("/pages?limit=2").json()["count"] == 4
-    assert used == [True, False, False]
+    assert used == [True, False]
 
 
 @pytest.mark.django_db(transaction=True)

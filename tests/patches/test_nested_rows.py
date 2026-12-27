@@ -62,6 +62,12 @@ class ListedStruct(msgspec.Struct, rename="camel"):
 
 
 @pytest.fixture(autouse=True)
+def only_what_is_asked(settings: Any) -> None:
+    """These tests are about the relations that the view asks for."""
+    settings.LOAD_RELATIONS = False
+
+
+@pytest.fixture(autouse=True)
 def books() -> list[Book]:
     tags = [Tag.objects.create(name=name) for name in "abc"]
     made = []
