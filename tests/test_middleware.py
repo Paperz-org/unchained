@@ -48,6 +48,28 @@ MAIN = """
         def process_view(self, request, view, args, kwargs):
             seen.append("view")
 
+    class Quick(Plain):
+        blocks = False
+
+        def process_view(self, request, view, args, kwargs):
+            seen.append("quick view")
+
+    class QuickLast(Quick):
+        def process_request(self, request):
+            seen.append("last in")
+
+    class Saves(Plain):
+        def blocks(self, request):
+            seen.append(f"asked for {request.path}")
+            return True
+
+    class QuickInDjango62(Quick):
+        async_capable = False
+
+    class Around(Quick):
+        def __call__(self, request):
+            return super().__call__(request)
+
     app = Unchained(MIDDLEWARE=lambda default: [*default, *EXTRA])
 
     @app.get("/plain")
@@ -168,6 +190,37 @@ def test_middleware_with_async_code_or_a_choice_stay_async(tmp_path: Path, extra
     write(tmp_path, source(extra))
     trips = {"OwnAsync": 0, "Chosen": 3}[extra]  # its two steps, and the end since there was a thread
     assert asked(tmp_path, "[status, trips['all']]") == [200, trips]
+
+
+@pytest.mark.patches
+@pytest.mark.parametrize(
+    ("extra", "trips"),
+    [
+        (("Quick", "QuickLast"), 0),
+        (("QuickInDjango62",), 0),
+        (("Quick", "Saves"), 2),  # what it saves, and the end since there was a thread
+        (("Quick", "OwnAsync", "Quick"), 0),
+    ],
+)
+def test_middleware_that_says_it_never_waits(tmp_path: Path, extra: tuple[str, ...], trips: int) -> None:
+    write(tmp_path, source(*extra))
+    assert asked(tmp_path, "[status, trips['all']]") == [200, trips]
+
+
+@pytest.mark.patches
+@pytest.mark.parametrize("extra", [("Quick", "Plain"), ("Around",)])
+def test_one_that_may_wait_takes_the_others_along(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    write(tmp_path, source(*extra))
+    assert asked(tmp_path, "[status, 0 < trips['all'] <= 5]") == [200, True]
+
+
+def test_steps_that_never_wait_come_in_the_same_order(tmp_path: Path) -> None:
+    write(tmp_path, source("Quick", "OwnAsync", "Saves", "QuickLast"))
+    seen = asked(tmp_path, "main.seen")
+    assert [one for one in seen if not one.startswith("asked")] == [
+        *("plain in", "own in", "plain in", "last in", "quick view", "quick view"),
+        *("plain out", "plain out", "own out", "plain out"),
+    ]
 
 
 @pytest.mark.patches

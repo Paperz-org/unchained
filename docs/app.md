@@ -41,7 +41,8 @@ $ curl localhost:8000/api/settings
   `Unchained(MIDDLEWARE=lambda default: [*default, "shop.middleware.log"])`.
 - With an async server, the default middleware need no thread, unless there is something to wait for: a session to
   save, a form to check. A sync middleware you add takes one, and then all of them cross to it together. Async
-  middleware, such as django-cors-headers, keep it free.
+  middleware, such as django-cors-headers, keep it free, and so does
+  [one that says it never waits](patches.md#middleware-that-never-waits).
 
 Settings can live in a module, named by `UNCHAINED_SETTINGS_MODULE` in the environment or in `.env`:
 

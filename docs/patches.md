@@ -18,13 +18,43 @@ The answers are the same with and without these:
 | Django | The text of queries, and what a filter means | Both are worked out again each time, while only the values change |
 | Django | `prefetch_related` | It makes a manager and a query for each object, only to keep a list in them |
 | Django | Objects made from a row | They go through all that `Model(...)` accepts |
-| asgiref | Threads | One is started, then ended, for each request with sync code |
+| asgiref | A name that a `Local` does not have | Most that are looked for are missing, and each writes an error that no one reads |
 | django-ninja | What a request sends | It goes through Python code that is there for the objects of Django |
 | django-ninja | Answers | Objects become dictionaries, one by one, then JSON |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are |
 
 `Unchained` also has its own request handler, a class that inherits from Django's. It goes to a thread only for
-what can block. Django's own handler is left as it is.
+what can block, and keeps its threads for the next requests. Django's own handler is left as it is.
+
+### Middleware that never waits
+
+Django runs a middleware that has sync code in a thread. One that only looks at the request or changes headers can
+say that it needs none:
+
+```python
+from django.utils.deprecation import MiddlewareMixin  # django.middleware from Django 6.2
+
+
+class Version(MiddlewareMixin):
+    blocks = False
+
+    def process_response(self, request, response):
+        response["X-Version"] = "2"
+        return response
+```
+
+!!! warning
+
+    A wrong `blocks = False` stops the whole server while it waits, for all requests. Anything that uses the
+    database, the cache, a file or the network blocks, and so does `request.user`, or a session that was not read.
+    Django's ORM raises `SynchronousOnlyOperation` there; the rest gives no error.
+
+`blocks` can be a method, `def blocks(self, request) -> bool`, for one that sometimes saves something at the end: it
+is asked just before `process_response`. The rest must never wait.
+
+It is for a `MiddlewareMixin` that keeps its `__call__`: any other one can be written with `async def`. There is
+no thread at all once each middleware says so or is async. When one is not, the sync ones share a single trip. The
+default middleware of Django and whitenoise do not say it themselves, so unchained does it for them.
 
 To know whether a bug comes from one of these, leave them all out:
 
