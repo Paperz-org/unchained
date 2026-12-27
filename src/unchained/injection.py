@@ -9,8 +9,8 @@ parses, validates and documents all of it, then the dependencies are called with
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
-from dataclasses import dataclass, field, replace
-from functools import cache, wraps
+from dataclasses import dataclass, replace
+from functools import cache, partial, wraps
 from inspect import Parameter
 from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 
@@ -122,73 +122,154 @@ def as_async_context(call: Call, arguments: dict[str, Any]) -> Any:
     return asynccontextmanager(call)(**arguments) if _is_async(call) else _in_thread(call, arguments)
 
 
-@dataclass
-class _Asked:
-    """
-    A request being answered.
+class Step(NamedTuple):
+    """A dependency, or the view: what is called, and where each of its arguments comes from."""
 
-    Not closures that call each other: those are a cycle, which keeps every request in
-    memory until the garbage collector runs.
-    """
+    call: Call
+    parsed: tuple[str, ...]
+    requests: tuple[str, ...]
+    #: the place of the step that makes each
+    injected: tuple[tuple[str, int], ...]
+    is_async: bool = False
+    #: `call` gives a context, to close after the view
+    opens: bool = False
+    #: only reads an attribute: no need for a thread
+    is_automatic: bool = False
 
-    view: Call
-    request: HttpRequest
-    parsed: dict[str, Any]
-    results: dict[Call, Any] = field(default_factory=dict)
 
-    def given(self, needs: Needs) -> dict[str, Any]:
-        given = {name: self.parsed[name] for name in needs.parsed if name in self.parsed}
-        return given | dict.fromkeys(needs.requests, as_request(self.request)) if needs.requests else given
+class Group(NamedTuple):
+    """Steps that run without going back to the event loop: sync ones, in Django's sync thread, or a single other."""
 
-    def arguments(self, call: Call, stack: ExitStack) -> dict[str, Any]:
-        needs = _needs(call)
-        return self.given(needs) | {name: self.solve(need, stack) for name, need in needs.injected.items()}
+    steps: tuple[Step, ...]
+    in_thread: bool
+    opens: bool
 
-    def solve(self, need: Dependency, stack: ExitStack) -> Any:
-        if need.use_cache and need.call in self.results:
-            return self.results[need.call]
+
+class Plan(NamedTuple):
+    """All that a view asks for, in the order it is called."""
+
+    view: Step
+    steps: tuple[Step, ...]
+    groups: tuple[Group, ...]
+    opens: bool
+    reads_request: bool
+
+
+def _step(call: Call, needs: Needs, injected: list[tuple[str, int]], **kind: bool) -> Step:
+    return Step(call, tuple(needs.parsed), tuple(needs.requests), tuple(injected), **kind)
+
+
+def _grouped(steps: list[Step]) -> Generator[Group]:
+    together: list[Step] = []
+    for step in steps:
+        # an automatic one follows the others in the thread, but needs none by itself
+        if not step.is_async and (together or not step.is_automatic):
+            together.append(step)
+            continue
+        if together:
+            yield Group(tuple(together), True, any(one.opens for one in together))
+            together = []
+        yield Group((step,), False, step.opens)
+    if together:
+        yield Group(tuple(together), True, any(one.opens for one in together))
+
+
+def _planned(view: Call) -> Plan:
+    """The steps of a view, with what `overrides` has now."""
+    steps: list[Step] = []
+    places: dict[Call, int] = {}
+
+    def places_of(needs: Needs) -> list[tuple[str, int]]:
+        return [(name, place(need)) for name, need in needs.injected.items()]
+
+    def place(need: Dependency) -> int:
+        if need.use_cache and need.call in places:
+            return places[need.call]
         call = overrides.get(need.call, need.call)
-        if _is_async(call):
-            raise ConfigError(
-                f"{call} is async, but {self.view} and its dependencies are not: override with a sync function"
-            )
-        given = self.arguments(call, stack)
-        if _is(inspect.isgeneratorfunction, call):
-            result = stack.enter_context(contextmanager(call)(**given))
-        else:
-            result = call(**given)
-        return self.results.setdefault(need.call, result) if need.use_cache else result
+        needs, is_async = _needs(call), _is_async(call)
+        opens = _is(inspect.isgeneratorfunction, call) or _is(inspect.isasyncgenfunction, call)
+        injected = places_of(needs)
+        called: Call = (asynccontextmanager if is_async else contextmanager)(call) if opens else call
+        is_automatic = not opens and call in automatic.values()
+        steps.append(_step(called, needs, injected, is_async=is_async, opens=opens, is_automatic=is_automatic))
+        if need.use_cache:
+            places[need.call] = len(steps) - 1
+        return len(steps) - 1
 
-    async def aarguments(self, call: Call, stack: AsyncExitStack) -> dict[str, Any]:
-        needs = _needs(call)
-        return self.given(needs) | {name: await self.asolve(need, stack) for name, need in needs.injected.items()}
+    needs = _needs(view)
+    last = _step(view, needs, places_of(needs))
+    return Plan(
+        last,
+        tuple(steps),
+        tuple(_grouped(steps)),
+        any(step.opens for step in steps),
+        any(step.requests for step in (*steps, last)),
+    )
 
-    async def asolve(self, need: Dependency, stack: AsyncExitStack) -> Any:
-        if need.use_cache and need.call in self.results:
-            return self.results[need.call]
-        call = overrides.get(need.call, need.call)
-        given = await self.aarguments(call, stack)
-        if _is(inspect.isgeneratorfunction, call) or _is(inspect.isasyncgenfunction, call):
-            result = await stack.enter_async_context(as_async_context(call, given))
-        elif call in automatic.values():
-            result = call(**given)  # only reads an attribute: no need for a thread
-        else:
-            result = await _acall(call, given)
-        return self.results.setdefault(need.call, result) if need.use_cache else result
+
+def _arguments(step: Step, request: Any, parsed: dict[str, Any], results: list[Any]) -> dict[str, Any]:
+    given = {name: parsed[name] for name in step.parsed if name in parsed}
+    for name in step.requests:
+        given[name] = request
+    for name, place in step.injected:
+        given[name] = results[place]
+    return given
+
+
+def _run(steps: tuple[Step, ...], request: Any, parsed: dict[str, Any], results: list[Any], stack: Any) -> None:
+    """Add the results of sync steps. `stack` is for those that open something."""
+    for step in steps:
+        result = step.call(**_arguments(step, request, parsed, results))
+        results.append(stack.enter_context(result) if step.opens else result)
+
+
+_run_in_thread = sync_to_async(_run)
+
+
+async def _close_in_thread(stack: ExitStack, *error: Any) -> bool:
+    return bool(await sync_to_async(stack.__exit__)(*error))
+
+
+def _solved(plan: Plan, request: HttpRequest, parsed: dict[str, Any], stack: ExitStack | None = None) -> dict[str, Any]:
+    """The arguments of the view."""
+    asked = as_request(request) if plan.reads_request else request
+    results: list[Any] = []
+    _run(plan.steps, asked, parsed, results, stack)
+    return _arguments(plan.view, asked, parsed, results)
+
+
+async def _asolved(plan: Plan, request: HttpRequest, parsed: dict[str, Any], stack: Any = None) -> dict[str, Any]:
+    asked = as_request(request) if plan.reads_request else request
+    results: list[Any] = []
+    for steps, in_thread, opens in plan.groups:
+        if in_thread:
+            inner = ExitStack() if opens else None
+            if inner is not None:  # before they run: what is open is closed if a later one fails
+                stack.push_async_exit(partial(_close_in_thread, inner))
+            await _run_in_thread(steps, asked, parsed, results, inner)
+            continue
+        (step,) = steps
+        result = step.call(**_arguments(step, asked, parsed, results))
+        if opens:
+            result = await stack.enter_async_context(result)
+        elif step.is_async:
+            result = await result
+        results.append(result)
+    return _arguments(plan.view, asked, parsed, results)
 
 
 @contextmanager
-def _resolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> Generator[dict[str, Any]]:
-    """The arguments of `view`; its dependencies are closed on the way out."""
+def _resolved(plan: Plan, request: HttpRequest, parsed: dict[str, Any]) -> Generator[dict[str, Any]]:
+    """The arguments of the view; its dependencies are closed on the way out."""
     with ExitStack() as stack:
-        yield _Asked(view, request, parsed).arguments(view, stack)
+        yield _solved(plan, request, parsed, stack)
 
 
 @asynccontextmanager
-async def _aresolved(view: Call, request: HttpRequest, parsed: dict[str, Any]) -> AsyncGenerator[dict[str, Any]]:
+async def _aresolved(plan: Plan, request: HttpRequest, parsed: dict[str, Any]) -> AsyncGenerator[dict[str, Any]]:
     """`_resolved` when something is async; what is not runs in Django's sync thread."""
     async with AsyncExitStack() as stack:
-        yield await _Asked(view, request, parsed).aarguments(view, stack)
+        yield await _asolved(plan, request, parsed, stack)
 
 
 def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
@@ -225,13 +306,27 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
                     f"{view}: the parameter {name!r} is declared in two different ways, `{parsed[name]}` and `{param}`"
                 )
 
-    injected = bool(_needs(view).injected)
+    usual = _planned(view)
+
+    def now() -> Plan:
+        """The plan of a request: a new one for a test that overrides something."""
+        return _planned(view) if overrides else usual
+
+    def only_sync() -> Plan:
+        plan = now()
+        if plan is not usual and (wrong := next((step.call for step in plan.steps if step.is_async), None)):
+            wrong = getattr(wrong, "__wrapped__", wrong)
+            raise ConfigError(
+                f"{wrong} is async, but {view} and its dependencies are not: override with a sync function"
+            )
+        return plan
+
     # ninja looks at the kind of function it gets
     wrapper: Call
     if inspect.isasyncgenfunction(view):
 
         async def astream(request: HttpRequest, **values: Any) -> AsyncGenerator[Any]:
-            async with _aresolved(view, request, values) as arguments, aclosing(view(**arguments)) as items:
+            async with _aresolved(now(), request, values) as arguments, aclosing(view(**arguments)) as items:
                 async for item in items:
                     yield item
 
@@ -241,7 +336,7 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
             raise ConfigError(f"{view}: a view that yields has to be async to use async dependencies")
 
         def stream(request: HttpRequest, **values: Any) -> Generator[Any]:
-            with _resolved(view, request, values) as arguments:
+            with _resolved(only_sync(), request, values) as arguments:
                 yield from view(**arguments)
 
         wrapper = stream
@@ -257,20 +352,21 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
             return result
 
         async def aanswer(request: HttpRequest, **values: Any) -> Any:
-            asked = _Asked(view, request, values)
-            if not injected:
-                return await answered(asked.given(_needs(view)))
+            plan = now()
+            if not plan.opens:
+                return await answered(await _asolved(plan, request, values))
             async with AsyncExitStack() as stack:
-                return await answered(await asked.aarguments(view, stack))
+                return await answered(await _asolved(plan, request, values, stack))
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = aanswer
     else:
 
         def answer(request: HttpRequest, **values: Any) -> Any:
-            if not injected:
-                return _read(view(**_Asked(view, request, values).given(_needs(view))), declared)
-            with _resolved(view, request, values) as arguments:
+            plan = only_sync()
+            if not plan.opens:
+                return _read(view(**_solved(plan, request, values)), declared)
+            with _resolved(plan, request, values) as arguments:
                 return _read(view(**arguments), declared)
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 

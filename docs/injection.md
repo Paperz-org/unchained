@@ -43,7 +43,8 @@ $ curl localhost:8000/api/items/3 -H "Authorization: ann"
   you don't need it.
 - A class works too: with `page: Annotated[Page, Depends()]`, `Page` is created from the request.
 - Sync and async mix. With an async dependency the view is served async, and sync code runs in Django's
-  thread, where the ORM is allowed.
+  thread, where the ORM is allowed. Those that follow each other go there together, so a sync one between two
+  async ones costs a trip of its own.
 - The same parameter name can be read in several places, as long as it is declared the same way everywhere.
 
 ## Clean up after the view
