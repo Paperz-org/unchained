@@ -18,10 +18,15 @@ The answers are the same with and without these:
 | Django | Filters, `get`, `first`, and the text of queries | What they mean is worked out again each time, while only the values change. It is prepared once for each shape of query |
 | Django | `prefetch_related` | It makes a manager and a query for each object, only to keep a list in them |
 | Django | Objects made from a row | They go through all that `Model(...)` accepts |
+| Django | Sync streams and files | They are read to their end before any of it is sent, and are whole in memory |
+| Django | Passwords in async code | They are hashed on the event loop, where every other request waits: login, unknown users, `acreate_user` |
 | asgiref | A name that a `Local` does not have | Most that are looked for are missing, and each writes an error that no one reads |
 | django-ninja | What a request sends | It goes through Python code that is there for the objects of Django, and where each parameter goes is worked out again |
 | django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are |
+
+Two of them also change when things happen. A sync stream is sent as it is read, so its headers and first parts are
+gone when an error comes later: Django would have sent nothing but the headers. And passwords are hashed in a thread.
 
 `Unchained` also has its own request handler, a class that inherits from Django's. It goes to a thread only for
 what can block, and keeps its threads for the next requests. Django's own handler is left as it is.

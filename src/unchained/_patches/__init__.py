@@ -23,6 +23,8 @@ class Patch(NamedTuple):
     why: str
     #: what only the last versions of Django have
     recent: tuple[str, ...] = ()
+    #: what those before Django 6.1 need
+    older: tuple[str, ...] = ()
 
 
 OPTIONAL = (
@@ -82,6 +84,17 @@ OPTIONAL = (
         ("django.db.models.base.Model.from_db",),
         "An object made from a row goes through all that `Model(...)` accepts.",
         recent=("django.db.models.base.ModelState.__del__",),
+    ),
+    Patch(
+        "django.streaming",
+        ("django.http.response.StreamingHttpResponse.__aiter__",),
+        "A sync stream, or a file, is read to its end before any of it is sent.",
+    ),
+    Patch(
+        "django.passwords",
+        ("django.contrib.auth.apps.AuthConfig.ready",),  # which replaces what needs the models
+        "Hashing a password takes a large part of a second, during which no other request of the server goes on.",
+        older=("django.contrib.auth.hashers.acheck_password",),
     ),
     Patch(
         "asgiref",
