@@ -95,7 +95,7 @@ def changed(folder: Path, app: str, switch: str = "1") -> set[str]:
 
 def listed(*patches: _patches.Patch) -> set[str]:
     recent = django.VERSION >= (6, 1)
-    return {name for patch in patches for name in (*patch.replaces, *(patch.recent if recent else ()))}
+    return {name for patch in patches for name in (*patch.replaces, *(patch.recent if recent else patch.older))}
 
 
 UNSEEN = {

@@ -118,7 +118,7 @@ async def test_the_function_alone() -> None:
 
 async def test_python_goes_on_during_a_hash() -> None:
     """A thread would be of no use for a hash that keeps the interpreter for itself."""
-    worker = threading.Thread(target=hashlib.pbkdf2_hmac, args=("sha256", b"secret", b"salt", 300_000))
+    worker = threading.Thread(target=hashlib.pbkdf2_hmac, args=("sha256", b"secret", b"salt", 1_000_000))
     switch, turns = sys.getswitchinterval(), 0
     sys.setswitchinterval(STUCK)  # nothing is given back but on purpose
     try:
@@ -128,7 +128,7 @@ async def test_python_goes_on_during_a_hash() -> None:
             turns += 1
     finally:
         sys.setswitchinterval(switch)
-    assert turns > 100
+    assert turns > 10  # one or two, when it is kept
 
 
 PROJECT = """
