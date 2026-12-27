@@ -506,6 +506,7 @@ def test_the_renderer(books: list[Book]) -> None:
     assert client.get("/books").json()[2]["title"] == "Book 2"
 
 
+@pytest.mark.patches
 def test_the_renderer_writes_declared_dictionaries(monkeypatch: pytest.MonkeyPatch) -> None:
     """pydantic would take twice as long, and check first what is in them."""
     api = API(renderer=MsgspecRenderer())
