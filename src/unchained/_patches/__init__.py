@@ -81,8 +81,8 @@ OPTIONAL = (
     ),
     Patch(
         "django.models",
-        ("django.db.models.base.Model.from_db",),
-        "An object made from a row goes through all that `Model(...)` accepts.",
+        ("django.db.models.base.Model.from_db", "django.db.models.base.Model.__init__"),
+        "An object goes through all that `Model(...)` accepts, even with only the values of its columns.",
         recent=("django.db.models.base.ModelState.__del__",),
     ),
     Patch(
