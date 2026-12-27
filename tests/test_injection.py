@@ -2,6 +2,7 @@ import asyncio
 import gc
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
+from contextvars import ContextVar
 from typing import Annotated, Any, cast
 
 import ninja
@@ -27,6 +28,7 @@ from unchained import (
     Router,
     Schema,
     Status,
+    injection,
     paginate,
 )
 from unchained.dependencies import BaseCustom
@@ -249,7 +251,68 @@ def test_a_sync_dependency_shares_the_database_connection_of_an_async_view() -> 
     assert async_to_sync(TestAsyncClient(api).get)("/").json() == 1
 
 
+@pytest.fixture
+def trips(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The names of the dependencies in each trip to the thread."""
+    seen: list[list[str]] = []
+    run: Any = injection._run_in_thread
+
+    async def spy(steps: Any, *given: Any) -> None:
+        seen.append([step.call.__name__ for step in steps])
+        await run(steps, *given)
+
+    monkeypatch.setattr(injection, "_run_in_thread", spy)
+    return seen
+
+
+def test_sync_dependencies_that_follow_each_other_share_a_trip(trips: list[list[str]]) -> None:
+    current: ContextVar[str] = ContextVar("current", default="")
+
+    def first() -> int:
+        current.set("first")
+        return threading.get_ident()
+
+    def second(first: Annotated[int, Depends(first)]) -> list[Any]:
+        return [first == threading.get_ident() != main, current.get()]
+
+    async def between() -> str:
+        return current.get()
+
+    def third() -> str:
+        current.set("third")
+        return "third"
+
+    async def view(
+        second: Annotated[list[Any], Depends(second)],
+        between: Annotated[str, Depends(between)],
+        third: Annotated[str, Depends(third)],
+    ) -> list[Any]:
+        return [*second, between, third, current.get()]
+
+    main = threading.get_ident()
+    assert get(view).json() == [True, "first", "first", "third", "third"]
+    assert trips == [["first", "second"], ["third"]]
+
+
 # yield
+
+
+def test_what_is_open_is_closed_when_the_next_one_fails(trips: list[list[str]]) -> None:
+    log: list[str] = []
+
+    def fails(_: Annotated[str, Depends(opened(log, "it", False))]) -> None:
+        raise ValueError("no")
+
+    def never(_: Annotated[None, Depends(fails)]) -> None:
+        log.append("never")
+
+    async def view(_: Annotated[None, Depends(never)]) -> None: ...
+
+    with pytest.raises(ValueError, match="no") as error:
+        get(view)
+    assert error.traceback[-1].name == "fails"
+    assert log == ["open it", "it saw the error", "close it"]
+    assert trips == [["token", "sync", "fails", "never"]]
 
 
 def opened(log: list[str], name: str, asynchronous: bool, *needs: Any) -> Callable[..., Any]:
@@ -406,6 +469,39 @@ def test_override() -> None:
             assert get(view).json() == "nobody"
         assert get(view).json() == "user:test"
     assert get(view).json() == "user:anonymous"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_override_with_other_needs(is_async: bool) -> None:
+    """The replacement opens something and has needs of its own, which the view did not have when it was declared."""
+    log: list[str] = []
+
+    def method(request: Request) -> Any:
+        return request.method
+
+    def replacement(
+        request: Request, it: Annotated[str, Depends(opened(log, "it", is_async, method))], size: int = 3
+    ) -> Iterator[str]:
+        yield f"{request.path}{it}{size}"
+        log.append("after")
+
+    def view(token: Annotated[str, Depends(token)]) -> str:
+        return token
+
+    async def aview(token: Annotated[str, Depends(token)]) -> str:
+        return token
+
+    api = API()
+    api.get("/", response=str)(aview if is_async else view)
+
+    def ask() -> Any:
+        return asyncio.run(TestAsyncClient(api).get("/")).json() if is_async else TestClient(api).get("/").json()
+
+    assert ask() == "anonymous"
+    with override(token, replacement):
+        assert ask() == "/it3"
+    assert log == ["open it", "after", "close it"]
+    assert ask() == "anonymous"
 
 
 def test_override_with_the_right_kind() -> None:
