@@ -22,7 +22,7 @@ The answers are the same with and without these:
 | Django | Passwords in async code | They are hashed on the event loop, where every other request waits: login, unknown users, `acreate_user` |
 | asgiref | A name that a `Local` does not have | Most that are looked for are missing, and each writes an error that no one reads |
 | django-ninja | What a request sends | It goes through Python code that is there for the objects of Django, and where each parameter goes is worked out again |
-| django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed |
+| django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed. JSON is written value by value in Python as soon as there is a date |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are |
 
 Two of them also change when things happen. A sync stream is sent as it is read, so its headers and first parts are

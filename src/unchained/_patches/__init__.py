@@ -114,7 +114,8 @@ OPTIONAL = (
     Patch(
         "ninja.output",
         ("ninja.operation.Operation._result_to_response",),
-        "Objects are made, wrapped, then read one by one, when their columns are all that is needed.",
+        "Objects are made, wrapped, then read one by one, when their columns are all that is needed. JSON is written"
+        " value by value in Python as soon as there is a date.",
     ),
 )
 

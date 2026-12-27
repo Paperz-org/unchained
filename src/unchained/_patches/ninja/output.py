@@ -15,16 +15,18 @@ from ninja import NinjaAPI
 from ninja.constants import NOT_SET
 from ninja.operation import Operation
 from ninja.renderers import JSONRenderer
-from ninja.responses import Status
-from pydantic import ValidationError
-from pydantic_core import PydanticSerializationError
+from ninja.responses import NinjaJSONEncoder, Status
 
 from ..._answers.plans import Rows, dictionaries
 from ..._answers.schemas import Writer, of_data, of_objects, of_page
+from ..._answers.values import written
 from ..._structs import write
 from ..._writing import ordinary
+from ...routing import Encoder
 
 _ninja: Any = Operation._result_to_response
+#: What tells the encoders that write as Django does
+_USUAL = (Encoder.default, NinjaJSONEncoder.default)
 
 
 @cache
@@ -47,6 +49,19 @@ def _writes_json(api: Any, temporal_response: HttpResponse) -> bool:
     renderer: Any = api.renderer
     usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
     return usual(type(api), type(renderer)) and not renderer.json_dumps_params and temporal_response.charset == "utf-8"
+
+
+def _written(renderer: Any, writer: Writer, valid: Any, options: dict[str, Any]) -> Any:
+    """The JSON that needs no encoder, or None."""
+    if getattr(renderer.render, "direct", False):  # it has its own way for the rest
+        if writer.is_native:
+            return writer.serializer.to_json(valid, **options)
+        return renderer.ordinary(valid) if writer.is_loose else None
+    if not writer.is_native and renderer.encoder_class.default not in _USUAL:
+        return None
+    if writer.is_loose:
+        return ordinary(valid)
+    return written(writer.as_json, valid, options) if writer.as_json else None
 
 
 def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
@@ -119,15 +134,10 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         if writer.plan:
             value = dictionaries(value, writer.plan)
         valid = writer.validate(value, context=context)
-        content = writer.serializer.to_json(valid, **options) if is_json and writer.is_native else None
-        # a null may be an infinite number, that `json` writes
-        if content is None or (writer.has_floats and b"null" in content):
-            # a renderer may write data without a schema in its own way
-            write_loose = getattr(self.api.renderer, "ordinary", ordinary)
-            content = write_loose(valid) if is_json and writer.is_loose else None
-            if content is None:
-                data = writer.serializer.to_python(valid, **options)
-    except (AttributeError, ValidationError, PydanticSerializationError):
+        content = _written(self.api.renderer, writer, valid, options) if is_json else None
+        if content is None:
+            data = writer.serializer.to_python(valid, **options)
+    except (AttributeError, ValueError):  # those of pydantic are values that are wrong too
         # ninja's error is the one that is known
         return _ninja(self, request, result, temporal_response)
     temporal_response.status_code = status
