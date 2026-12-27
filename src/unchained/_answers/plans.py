@@ -75,7 +75,7 @@ def may_miss(model: Any, name: str) -> bool:
 
 
 @cache
-def _is_listed(model: Any, name: str) -> bool:
+def is_listed(model: Any, name: str) -> bool:
     """Whether `all()` of a manager is Django's, which gives what was prefetched."""
     return bool(getattr(model, name).related_manager_cls.all is BaseManager.all)
 
@@ -89,7 +89,7 @@ def of_object(plan: Plan) -> Callable[[Any], dict[str, Any]]:
     for place, (key, name, inside) in enumerate((*plan.ones, *plan.many)):
         known[f"f{place}"] = of_object(inside)
         if place >= len(plan.ones):
-            listed = f"related(o, {name!r})" if _is_listed(plan.model, name) else f"o.{name}.all()"
+            listed = f"related(o, {name!r})" if is_listed(plan.model, name) else f"o.{name}.all()"
             pairs.append(f"{key!r}: [*map(f{place}, {listed})]")
         elif may_miss(plan.model, name):
             late.append(
@@ -132,7 +132,7 @@ def _of_rows(plan: Plan, places: _Places) -> Callable[..., list[dict[str, Any]]]
 
 
 @cache
-def _is_usual(kind: Any) -> bool:
+def is_usual(kind: Any) -> bool:
     """Whether a class of querysets reads its rows as Django does."""
     names = ("_fetch_all", "__iter__", "iterator", "_clone", "_chain")
     return all(getattr(kind, name) is getattr(QuerySet, name) for name in names)
@@ -147,7 +147,7 @@ def _added(query: Any) -> list[str]:
 def _is_open(asked: Any) -> bool:
     """Whether a query was not read, and gives the objects of its model with nothing more."""
     query, state = asked.query, vars(asked)
-    usual: Any = _is_usual  # its argument is a class, which mypy finds not hashable
+    usual: Any = is_usual  # its argument is a class, which mypy finds not hashable
     return (
         usual(type(asked))
         and state["_result_cache"] is None
@@ -169,7 +169,7 @@ def _has_rows(plan: Plan) -> bool:
         return False
     for _, name, inside in plan.many:
         found = getattr_static(plan.model, name)
-        if not _is_listed(plan.model, name) or inside.ones:
+        if not is_listed(plan.model, name) or inside.ones:
             return False
         if type(found) is ReverseManyToOneDescriptor and found.rel.field.target_field is not plan.model._meta.pk:
             return False

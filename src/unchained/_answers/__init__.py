@@ -5,5 +5,6 @@ What a view declares, a schema or a struct, says all that the answer reads of a 
 the rows of a query or objects become dictionaries, which pydantic or msgspec checks and writes in one go.
 
 - `plans`: the plan, and the dictionaries, from objects or from the rows of a query
+- `relations`: what the answer reads of other models, loaded with it
 - `schemas`: the plan of a schema, and what pydantic writes. Those of a struct are in `_structs`
 """

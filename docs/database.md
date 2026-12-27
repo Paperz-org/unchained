@@ -85,12 +85,40 @@ async def articles() -> list[ArticleOut]:
     return Article.objects.order_by("-published")[:20]
 ```
 
-When the schema only has columns of the model, the database is asked for those columns alone, and the answer is
-made from its rows, without objects of the model. A long text that the schema leaves out is never read.
+Only the columns that the schema reads are asked for, and the answer is made from the rows, without objects of the
+model. A long text that the schema leaves out is never read.
 
-The objects are still made when they matter: a schema with relations or `resolve_` methods, a file, a queryset
-with `prefetch_related`, `only`, `annotate` or `distinct`, a page of `@paginate`, a queryset or a model that
-changes how objects are loaded, or a listener of `pre_init` or `post_init`.
+The objects are still made when they matter: a schema with `resolve_` methods, a file, a queryset with `only`,
+`annotate` or `distinct`, a page of `@paginate`, a queryset or a model that changes how objects are loaded, or a
+listener of `pre_init` or `post_init`.
+
+### Relations
+
+An answer loads the relations that its schema reads:
+
+```python
+class BookOut(Schema):
+    title: str
+    author: AuthorOut
+    tags: list[TagOut]
+
+
+@app.get("/books")
+async def books() -> list[BookOut]:
+    return Book.objects.order_by("title")
+```
+
+This makes two queries: the books with their author, then all their tags. Django alone would ask for the author and
+the tags of each book, which is 41 queries for 20 books, and an error in an async view.
+
+What the view asks for with `select_related` or `prefetch_related` is kept, a `Prefetch` with its own queryset too:
+only what is missing is added. This does not see what a `resolve_` method reads: ask for it in the view.
+
+To choose all of it yourself, turn it off for the app:
+
+```python
+app = Unchained(LOAD_RELATIONS=False)
+```
 
 ## Sync code that uses the ORM
 

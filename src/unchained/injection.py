@@ -15,7 +15,7 @@ from inspect import Parameter
 from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 
 from asgiref.sync import sync_to_async
-from django.db.models import QuerySet
+from django.db.models import QuerySet, prefetch_related_objects
 from django.db.models.query import RawQuerySet
 from django.http import HttpRequest
 from ninja import Status
@@ -277,7 +277,13 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
     return result
 
 
-def _read(result: Any, declared: answers.Declared) -> Any:
+def _read(result: Any, declared: answers.Declared, is_paginated: bool) -> Any:
+    result = answers.completed(result, declared)
+    if is_paginated:  # only a page is read
+        return result
+    # one object alone asks as often either way
+    if (wanted := answers.lacking(result, declared)) and len(wanted[0]) > 1:
+        prefetch_related_objects(*wanted)
     return answers.rows(result, plan) if (plan := answers.plan(result, declared)) else result
 
 
@@ -289,14 +295,17 @@ def _unread(result: Any) -> list[Any]:
     return [found for found in every if isinstance(found, (QuerySet, RawQuerySet))]
 
 
-def injectable(view: Call, is_paginated: bool = False, declared: answers.Declared = answers.NOTHING) -> Call:
+def injectable(view: Call, is_paginated: bool = False, declared: answers.Declared | None = None) -> Call:
     """
     The view as ninja calls it: `view(request, **everything parsed from the request)`.
 
-    `declared` is what it answers lists of.
+    `declared` is what it answers. That of a page is known later: `paginate` comes first.
     """
     if hasattr(view, "_injected"):
+        known: dict[Any, Any] = vars(view)["_declared"]
+        known.update(declared or {})
         return view
+    declared = {} if declared is None else declared
 
     parsed: dict[str, Parameter] = {}
     for call in _tree(view):
@@ -344,11 +353,15 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
 
         async def answered(arguments: dict[str, Any]) -> Any:
             result = await _acall(view, arguments)
+            result = answers.completed(result, declared)
+            if is_paginated:  # only a page is read
+                return result
+            if wanted := answers.lacking(result, declared):
+                await run_sync(prefetch_related_objects, *wanted)
             if plan := answers.plan(result, declared):
                 return await run_sync(answers.rows, result, plan)
-            if not is_paginated:  # else only a page is read
-                for found in _unread(result):
-                    await run_sync(bool, found)
+            for found in _unread(result):
+                await run_sync(bool, found)
             return result
 
         async def aanswer(request: HttpRequest, **values: Any) -> Any:
@@ -365,9 +378,9 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
         def answer(request: HttpRequest, **values: Any) -> Any:
             plan = only_sync()
             if not plan.opens:
-                return _read(view(**_solved(plan, request, values)), declared)
+                return _read(view(**_solved(plan, request, values)), declared, is_paginated)
             with _resolved(plan, request, values) as arguments:
-                return _read(view(**arguments), declared)
+                return _read(view(**arguments), declared, is_paginated)
             raise RuntimeError(f"A dependency of {view} hid an error: it has to raise after its `yield`")
 
         wrapper = answer
@@ -377,6 +390,7 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
     returned = inspect.signature(view, eval_str=True).return_annotation
     vars(wrapper).update(
         _injected=True,
+        _declared=declared,
         __signature__=inspect.Signature(
             [request, *map(structs.parameter, parsed.values())], return_annotation=returned
         ),

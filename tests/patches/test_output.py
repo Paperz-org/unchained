@@ -342,9 +342,10 @@ def test_pages(books: list[Book], by_ninja: list[Any], options: dict[str, Any]) 
         direct, expected = answers(response, view, **options)
         assert direct == expected
         assert len(by_ninja) == left, response
+    wrong: Any
     for wrong in ({"items": books, "count": "x"}, {"items": [books[0], books[0].author], "count": 1}):
         with pytest.raises(ValidationError, match="NinjaResponseSchema"):
-            answers(PageOf, lambda wrong=wrong: wrong)
+            answers(PageOf, partial(lambda value: value, wrong))
 
 
 @isolate_apps("tests.shelf")
@@ -474,7 +475,8 @@ def test_every_relation(by_ninja: list[Any]) -> None:
         assert len(by_ninja) == left, schema
 
 
-def test_relations_ask_the_database_as_often(books: list[Book], django_assert_num_queries: Any) -> None:
+def test_relations_ask_the_database_as_often(books: list[Book], django_assert_num_queries: Any, settings: Any) -> None:
+    settings.LOAD_RELATIONS = False
     api = API()
     api.get("/", response=list[Tagged])(
         lambda: Book.objects.select_related("author").prefetch_related("tags").order_by("title")
