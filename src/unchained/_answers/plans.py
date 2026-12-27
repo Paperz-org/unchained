@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
 from inspect import getattr_static
+from operator import attrgetter
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
@@ -39,6 +40,8 @@ class Plan:
     ones: tuple[tuple[str, str, "Plan"], ...] = ()
     #: a list each
     many: tuple[tuple[str, str, "Plan"], ...] = ()
+    #: whether its only column is wanted by itself, and not in a dictionary
+    is_key: bool = False
 
     def models(self) -> Iterator[Any]:
         yield self.model
@@ -81,8 +84,10 @@ def is_listed(model: Any, name: str) -> bool:
 
 
 @cache
-def of_object(plan: Plan) -> Callable[[Any], dict[str, Any]]:
+def of_object(plan: Plan) -> Callable[[Any], Any]:
     """What makes a dictionary of an object."""
+    if plan.is_key:
+        return attrgetter(plan.columns[0][1])
     known: dict[str, Any] = {"related": related}
     pairs = [f"{key!r}: o.{name}" for key, name in plan.columns]
     late = []
@@ -119,6 +124,8 @@ def _of_rows(plan: Plan, places: _Places) -> Callable[..., list[dict[str, Any]]]
     """What makes the dictionaries of rows, given its lists by the key of their owner."""
 
     def literal(plan: Plan, places: _Places) -> str:
+        if plan.is_key:
+            return f"r[{places.key}]"
         found = dict(places.columns)
         pairs = [f"{key!r}: r[{found[name]}]" for key, name in plan.columns]
         for (key, _, inside), its in zip(plan.ones, places.ones, strict=True):
@@ -159,6 +166,15 @@ def _is_open(asked: Any) -> bool:
     )
 
 
+def _owner(found: Any) -> Any:
+    """The foreign key that tells whose each object of a list is."""
+    field = found.rel.field
+    if type(found) is ReverseManyToOneDescriptor:
+        return field
+    name = field.m2m_reverse_field_name() if found.reverse else field.m2m_field_name()
+    return found.through._meta.get_field(name)
+
+
 @cache
 def _has_rows(plan: Plan) -> bool:
     """Whether rows have all that a plan reads."""
@@ -171,7 +187,7 @@ def _has_rows(plan: Plan) -> bool:
         found = getattr_static(plan.model, name)
         if not is_listed(plan.model, name) or inside.ones:
             return False
-        if type(found) is ReverseManyToOneDescriptor and found.rel.field.target_field is not plan.model._meta.pk:
+        if _owner(found).target_field is not plan.model._meta.pk:
             return False
     return all(_has_rows(inside) for _, _, inside in (*plan.ones, *plan.many))
 

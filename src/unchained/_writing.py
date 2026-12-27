@@ -17,5 +17,9 @@ def ordinary(data: Any) -> bytes | None:
         content = to_json(data)
     except (ValueError, PydanticSerializationError):
         return None
-    # as keys, these are "null", "Infinity" and "NaN" in `json`
-    return None if b'None":' in content or b'inf":' in content or b'nan":' in content else content
+    return content if are_keys_alike(content) else None
+
+
+def are_keys_alike(content: bytes) -> bool:
+    """Whether no key may be one of those that are "null", "Infinity" and "NaN" in `json`."""
+    return not (b'None":' in content or b'inf":' in content or b'nan":' in content)

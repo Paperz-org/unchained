@@ -8,11 +8,14 @@ need no object of the schema either: only its options, or its code, can tell the
 from functools import cache
 from typing import Any, NamedTuple, get_args, get_origin
 
+from django.db.models import Model
 from ninja import Schema
+from ninja.orm.fields import create_m2m_link_type
 from pydantic_core import SchemaSerializer, SchemaValidator
 
 from .._patches.django.models import is_column
 from .._patches.ninja.input import is_ninja, is_simple, validator
+from . import values
 from .plans import Plan, may_miss, relation
 
 #: The types that `json` and pydantic write alike: they don't for dates
@@ -21,6 +24,8 @@ _NATIVE = {"int", "float", "bool", "str"}
 _PLAIN = {"any", "bool", "date", "datetime", "decimal", "float", "int", "none", "str", "time", "timedelta", "uuid"}
 #: What an object of a schema may do besides holding values
 _CODE = ("custom_init", "post_init", "serialization")
+#: Reads the key of an object for a `ModelSchema`, which has a class of its own for each type of key
+_KEY_OF: Any = vars(create_m2m_link_type(int))["_validate"].__func__.__code__
 
 
 class Writer(NamedTuple):
@@ -30,8 +35,9 @@ class Writer(NamedTuple):
     plan: Plan | None
     validate: Any
     serializer: Any
+    #: writes as `json` and Django do, None when some values may differ
+    as_json: Any
     is_native: bool
-    has_floats: bool
     #: whether it may hold values of any type
     is_loose: bool
 
@@ -96,6 +102,8 @@ class _Planner:
             return {**node, "schema": inside}, plan
         if node["type"] != "list" or "items_schema" not in node or "serialization" in node:
             raise _Left
+        if _is_key(node["items_schema"]):
+            return {**node, "items_schema": {"type": "any"}}, _keys(model)
         inside, plan = self.object(node["items_schema"], model)
         return {**node, "items_schema": inside}, plan
 
@@ -127,6 +135,20 @@ class _Planner:
         return {"type": "typed-dict", "fields": typed, **config}
 
 
+def _is_key(node: Any) -> bool:
+    function = node["function"]["function"] if node["type"] == "function-plain" else None
+    return getattr(getattr(function, "__func__", None), "__code__", None) is _KEY_OF
+
+
+@cache
+def _keys(model: Any) -> Plan:
+    """The keys alone, as `ModelSchema` answers a many-to-many field."""
+    key = model._meta.pk
+    if model.pk is not Model.pk or not is_column(model, key.attname):
+        raise _Left
+    return Plan(model, ((key.attname, key.attname),), is_key=True)
+
+
 def _parts(found: dict[str, Plan]) -> tuple[tuple[str, str, Plan], ...]:
     return tuple((name, name, plan) for name, plan in found.items())
 
@@ -136,17 +158,14 @@ def _types(schema: Any) -> set[str]:
     if "serialization" in schema:
         return {"any"}
     match schema["type"]:
-        case "nullable" | "default":
+        case "nullable" | "default" | "model":
             return _types(schema["schema"])
         case "list":
             return _types(schema.get("items_schema", {"type": "any"}))
-        case "dict" if schema.get("keys_schema", {"type": "any"})["type"] == "str":
+        case "dict" if _types(schema.get("keys_schema", {"type": "any"})) == {"str"}:
             return _types(schema.get("values_schema", {"type": "any"}))
-        case "model" | "typed-dict":
-            inside = schema if schema["type"] == "typed-dict" else schema["schema"]
-            if inside["type"] == "model-fields" and inside.get("computed_fields"):
-                return {"any"}
-            return set[str]().union(*(_types(field["schema"]) for field in inside["fields"].values()))
+        case "model-fields" | "typed-dict" if not schema.get("computed_fields"):
+            return set[str]().union(*(_types(field["schema"]) for field in schema["fields"].values()))
     return {schema["type"]}
 
 
@@ -160,8 +179,9 @@ def _writer(core: Any, plan: Plan | None, config: Any = None) -> Writer | None:
     # else pydantic takes the one that a class already has, which expects objects inside
     serializer = write(core, config, _use_prebuilt=False) if has_objects else write(core, config)
     types = _types(core)
-    is_loose = plan is None and not types.isdisjoint({"any", "dict"})
-    return Writer(plan, validate, serializer, types <= _NATIVE, "float" in types, is_loose)
+    is_loose = not has_objects and plan is None and not types.isdisjoint({"any", "dict"})
+    as_json = None if is_loose else values.serializer(core, config)
+    return Writer(plan, validate, serializer, as_json, types <= _NATIVE, is_loose)
 
 
 def _declared(kind: Any) -> bool:
