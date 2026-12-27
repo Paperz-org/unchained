@@ -15,7 +15,7 @@ The answers are the same with and without these:
 | Django | Settings | Each one that is read is first looked for among the methods of the settings |
 | Django | Routes | They are tried one by one: the last of 400 costs more than a query |
 | Django | Forms with files | They are read in small pieces, even when they are whole in memory |
-| Django | The text of queries, and what a filter means | Both are worked out again each time, while only the values change |
+| Django | Filters, `get`, `first`, and the text of queries | What they mean is worked out again each time, while only the values change. It is prepared once for each shape of query |
 | Django | `prefetch_related` | It makes a manager and a query for each object, only to keep a list in them |
 | Django | Objects made from a row | They go through all that `Model(...)` accepts |
 | asgiref | Threads | One is started, then ended, for each request with sync code |

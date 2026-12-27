@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from django.contrib.auth.models import Group, User
 from django.db import connection, models
+from django.db.backends.postgresql.base import DatabaseWrapper as PostgreSQL
 from django.db.models import Value
 from django.db.models.fields.files import FileField
 from django.db.models.functions import Lower, Now
@@ -13,7 +14,7 @@ from django.db.models.sql.subqueries import InsertQuery
 from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
-from unchained._patches.django import sql as sql_patch
+from unchained._patches.django import queries as queries_patch
 
 pytestmark = pytest.mark.django_db
 
@@ -21,15 +22,17 @@ pytestmark = pytest.mark.django_db
 @pytest.fixture(autouse=True)
 def inserted(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
     found: dict[Any, Any] = {}
-    monkeypatch.setattr(sql_patch, "_inserted", found)
+    monkeypatch.setattr(queries_patch, "_prepared", found)
     yield found
 
 
-def statement(how: Any, *objects: Any, returning: Any = None, raw: bool = False, fields: Any = None) -> Any:
+def statement(
+    how: Any, *objects: Any, returning: Any = None, raw: bool = False, fields: Any = None, on: Any = None
+) -> Any:
     model = type(objects[0])
     query: Any = InsertQuery(model)
     query.insert_values(fields or model._meta.local_concrete_fields, objects, raw=raw)
-    compiler = query.get_compiler("default")
+    compiler = query.get_compiler(connection=on or connection)
     compiler.returning_fields = returning
     try:
         made = how(compiler)
@@ -39,7 +42,9 @@ def statement(how: Any, *objects: Any, returning: Any = None, raw: bool = False,
 
 
 def same(*objects: Any, **options: Any) -> None:
-    assert statement(sql_patch._insert, *objects, **options) == statement(sql_patch._django_insert, *objects, **options)
+    assert statement(queries_patch._insert, *objects, **options) == statement(
+        queries_patch._django_insert, *objects, **options
+    )
 
 
 def test_kept(inserted: Any) -> None:
@@ -107,7 +112,7 @@ def test_a_field_saves_its_file_once(inserted: Any) -> None:
             app_label = "shelf"
 
     for name in ("first", "second", Lower(Value("THIRD"))):
-        statement(sql_patch._insert, Paper(id=1, name=name))
+        statement(queries_patch._insert, Paper(id=1, name=name))
     assert saved == ["first", "second", saved[2]] and any(inserted.values())
 
 
@@ -147,10 +152,10 @@ def test_a_default_of_the_database() -> None:
 
 
 def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, inserted: Any) -> None:
-    monkeypatch.setattr(sql_patch, "MOST", 1)
+    monkeypatch.setattr(queries_patch, "MOST", 1)
     same(Tag(id=1, name="a"))
     same(Group(id=1, name="a"))
-    assert [key[2] for key in inserted] == ["auth_group"]
+    assert [key[3] for key in inserted] == ["auth_group"]
 
 
 def test_a_conflict_is_left_to_django(inserted: Any) -> None:
@@ -162,3 +167,16 @@ def test_a_conflict_is_left_to_django(inserted: Any) -> None:
         Tag.objects.bulk_create([Tag(id=1, name="b")], ignore_conflicts=True)
     assert "IGNORE" in asked[0]["sql"] or "CONFLICT" in asked[0]["sql"]
     assert Tag.objects.get(id=1).name == "a"
+
+
+def test_several_rows_for_postgresql(inserted: Any) -> None:
+    """They have a list for each column: the text is the same for two rows and for a thousand. Nothing is sent."""
+    on: Any = PostgreSQL({**connection.settings_dict, "ENGINE": "django.db.backends.postgresql"}, "default")
+    options = {
+        "on": on,
+        "returning": Tag._meta.local_concrete_fields[:1],
+        "fields": Tag._meta.local_concrete_fields[1:],
+    }
+    for names in ("ab", "cde", "f", "gh", ["i", Lower(Value("J"))], "kl"):
+        same(*[Tag(name=name) for name in names], **options)
+    assert [(key[4], bool(kept)) for key, kept in inserted.items()] == [(True, True), (False, True)]

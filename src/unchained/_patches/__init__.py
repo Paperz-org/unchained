@@ -56,21 +56,17 @@ OPTIONAL = (
         "A form is read as a stream, in small pieces, even when it is whole in memory.",
     ),
     Patch(
-        "django.sql",
+        "django.queries",
         (
             "django.db.models.sql.compiler.SQLCompiler.as_sql",
             "django.db.models.sql.compiler.SQLInsertCompiler.as_sql",
-        ),
-        "The text of a query is written again each time, while only its values change.",
-    ),
-    Patch(
-        "django.filters",
-        (
             "django.db.models.sql.query.Query.add_q",
+            "django.db.models.query.QuerySet.get",
+            "django.db.models.query.QuerySet.first",
             "django.db.models.options.Options._expire_cache",
             "django.db.models.query_utils.RegisterLookupMixin._clear_cached_class_lookups",
         ),
-        "The field, the joins and the comparison of `filter(id=5)` are looked for again each time.",
+        "What a query means and its text are worked out again each time, while only its values change.",
     ),
     Patch(
         "django.prefetch",

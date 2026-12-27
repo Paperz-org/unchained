@@ -12,7 +12,7 @@ from django.db.models.functions import Lower
 from django.test.utils import isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
-from unchained._patches.django import sql as sql_patch
+from unchained._patches.django import queries as queries_patch
 
 pytestmark = pytest.mark.django_db
 
@@ -20,8 +20,12 @@ pytestmark = pytest.mark.django_db
 @pytest.fixture(autouse=True)
 def nothing_written(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
     written: dict[Any, Any] = {}
-    monkeypatch.setattr(sql_patch, "_written", written)
+    monkeypatch.setattr(queries_patch, "_prepared", written)
     yield written
+
+
+def texts(prepared: dict[Any, Any]) -> list[Any]:
+    return [kept for key, kept in prepared.items() if key[0] == "text"]
 
 
 def left(query: Any) -> Any:
@@ -36,7 +40,7 @@ def text(asked: Any, how: Any = None) -> Any:
     query = asked.all()  # `asked` stays as it is
     compiler = query.query.get_compiler("default")
     try:
-        sql, params = (how or sql_patch._write)(compiler)
+        sql, params = (how or queries_patch._write)(compiler)
     except Exception as error:  # noqa: BLE001 - the same error is expected
         return type(error), str(error)
     made = [(repr(column), written, alias) for column, written, alias in compiler.select]
@@ -77,8 +81,8 @@ KEPT: dict[str, tuple[Callable[[Any], Any], list[Any]]] = {
 def test_kept(nothing_written: Any, query: Callable[[Any], Any], values: list[Any]) -> None:
     for value in values:
         for _ in range(2):
-            assert text(query(value)) == text(query(value), sql_patch._django)
-    assert [bool(one) for one in nothing_written.values()] == [True]
+            assert text(query(value)) == text(query(value), queries_patch._django_text)
+    assert [bool(one) for one in texts(nothing_written)] == [True]
 
 
 OTHER_TEXTS: list[tuple[Any, Any]] = [
@@ -87,7 +91,6 @@ OTHER_TEXTS: list[tuple[Any, Any]] = [
     (User.objects.filter(id__in=[1]), User.objects.filter(id__in=[1, 2])),
     (User.objects.filter(id=1), User.objects.filter(pk__gt=1)),
     (User.objects.filter(last_login=None), User.objects.exclude(last_login=None)),
-    (User.objects.all()[:1], User.objects.all()[:2]),
     (User.objects.all()[1:], User.objects.all()),
     (User.objects.order_by("id"), User.objects.order_by("-id")),
     (User.objects.order_by("id"), User.objects.order_by("id").reverse()),
@@ -106,9 +109,16 @@ OTHER_TEXTS: list[tuple[Any, Any]] = [
 @pytest.mark.parametrize(("one", "other"), OTHER_TEXTS, ids=lambda query: str(query.query)[-60:])
 def test_what_looks_alike(nothing_written: Any, one: Any, other: Any) -> None:
     for query in (one, other) * 2:
-        assert text(query) == text(query, sql_patch._django)
-    assert len(nothing_written) == 2
-    assert all(nothing_written.values())
+        assert text(query) == text(query, queries_patch._django_text)
+    assert len(texts(nothing_written)) == 2
+    assert all(texts(nothing_written))
+
+
+def test_pages_share_a_text(nothing_written: Any) -> None:
+    for low, high in ((0, 1), (0, 20), (20, 40), (40, None), (0, 1)):
+        query = User.objects.order_by("id")[low:high]
+        assert text(query) == text(query, queries_patch._django_text)
+    assert [bool(one) for one in texts(nothing_written)] == [True]
 
 
 LEFT: list[Any] = [
@@ -136,8 +146,8 @@ LEFT: list[Any] = [
 @pytest.mark.parametrize("query", LEFT, ids=range(len(LEFT)))
 def test_left_to_django(nothing_written: Any, query: Any) -> None:
     for _ in range(2):
-        assert text(query) == text(query, sql_patch._django)
-    assert not any(nothing_written.values())
+        assert text(query) == text(query, queries_patch._django_text)
+    assert not any(texts(nothing_written))
 
 
 @isolate_apps("tests.shelf")
@@ -158,14 +168,14 @@ def test_a_column_with_its_own_text() -> None:
 
     for value in (1, 2, 1):
         query = Counted.objects.filter(number=value)
-        assert text(query) == text(query, sql_patch._django)
+        assert text(query) == text(query, queries_patch._django_text)
 
 
 def test_only_the_last_ones_are_kept(nothing_written: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sql_patch, "MOST", 3)
+    monkeypatch.setattr(queries_patch, "MOST", 3)
     for length in range(1, 9):
-        query = User.objects.filter(id__in=range(length))
-        assert text(query) == text(query, sql_patch._django)
+        query = User.objects.filter(id__in=[*range(length)])
+        assert text(query) == text(query, queries_patch._django_text)
     assert len(nothing_written) == 3
 
 
