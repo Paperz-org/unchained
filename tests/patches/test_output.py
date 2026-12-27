@@ -20,6 +20,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    ValidationError,
     computed_field,
     field_serializer,
     field_validator,
@@ -292,6 +293,58 @@ def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
         direct, expected = answers(response, view)
         assert direct == expected
         assert len(by_ninja) == left
+
+
+class PageOf(Schema):
+    """What `paginate` answers."""
+
+    items: list[Whole]
+    count: int
+    more: str | None = "no"
+
+
+class TwoLists(Schema):
+    books: list[Native]
+    people: list[Author_] = Field(alias="authors")
+
+
+class Counted(Schema):
+    items: list[Native]
+    count: int
+
+    @field_validator("count")
+    @classmethod
+    def one_more(cls, count: int) -> int:
+        return count + 1
+
+
+class Resolved(Schema):
+    items: list[Native]
+    count: int
+
+    @staticmethod
+    def resolve_count(page: Any) -> int:
+        return 7
+
+
+@pytest.mark.parametrize("options", [{}, {"by_alias": True}, {"exclude_defaults": True}, {"exclude_unset": True}])
+def test_pages(books: list[Book], by_ninja: list[Any], options: dict[str, Any]) -> None:
+    people = Author.objects.order_by("name")
+    for response, view, left in (
+        (PageOf, lambda: {"items": Book.objects.order_by("title"), "count": 3}, 1),
+        (PageOf, lambda: {"items": [*books], "count": 3, "more": None, "other": 1}, 1),
+        (PageOf, lambda: {"items": Book.objects.none(), "count": 0}, 2),
+        (PageOf, lambda: {"items": [books[0], books[0].author], "count": 1}, 2),
+        (TwoLists, lambda: {"books": books, "authors": people}, 1),
+        (Counted, lambda: {"items": books, "count": 1}, 2),
+        (Resolved, lambda: {"items": books, "count": 1}, 2),
+    ):
+        by_ninja.clear()
+        direct, expected = answers(response, view, **options)
+        assert direct == expected
+        assert len(by_ninja) == left, response
+    with pytest.raises(ValidationError, match="response.count"):
+        answers(PageOf, lambda: {"items": books, "count": "x"})
 
 
 @isolate_apps("tests.shelf")

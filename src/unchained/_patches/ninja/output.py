@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
 from ..._answers.plans import Rows, dictionaries
-from ..._answers.schemas import Writer, of_data, of_objects
+from ..._answers.schemas import Writer, of_data, of_objects, of_page
 from ..._structs import write
 from ..._writing import ordinary
 
@@ -59,6 +59,18 @@ def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
     return result, status, model if isinstance(status, int) else NOT_SET
 
 
+def _page(result: dict[Any, Any], model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
+    """The same for a dictionary that holds lists of objects."""
+    lists = {key: [*value] for key, value in result.items() if isinstance(value, list | QuerySet) and value}
+    held = {key: kinds.pop() for key, value in lists.items() if len(kinds := {*map(type, value)}) == 1}
+    held = {key: kind for key, kind in held.items() if issubclass(kind, Model)}
+    found = of_page(model, tuple(held.items()), makes_objects) if held else None
+    if not found:
+        return None
+    writer, plans = found
+    return {**result, **{key: dictionaries(lists[key], plan) for key, plan in plans.items()}}, writer
+
+
 def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
     """What to write, with the objects read once if it is a query, and how."""
     if type(result) is Rows:
@@ -66,6 +78,8 @@ def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | 
         return (result, writer) if writer else None
     if type(result) in (dict, list, str, int, float, bool) and (writer := of_data(model)):
         return result, writer
+    if type(result) is dict:
+        return _page(result, model, makes_objects)
     if isinstance(result, Model):
         kinds, many = {type(result)}, False
     elif isinstance(result, list | QuerySet):

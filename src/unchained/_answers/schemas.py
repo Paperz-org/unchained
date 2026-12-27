@@ -186,6 +186,39 @@ def of_objects(response_model: Any, model: Any, many: bool, makes_objects: bool 
     return _of_model(schema, model, many, makes_objects) if _declared(schema) else None
 
 
+@cache
+def of_page(response_model: Any, held: tuple[tuple[str, Any], ...], makes_objects: bool) -> tuple[Writer, Any] | None:
+    """For a dictionary that holds lists of objects among plain values, as a page does; with the plan of each list."""
+    schema = response_model.model_fields["response"].annotation
+    if response_model.model_fields["response"].metadata or not _declared(schema) or not is_simple(schema):
+        return None
+    core = schema.__pydantic_core_schema__
+    definitions = core["definitions"] if core["type"] == "definitions" else []
+    node = core["schema"] if definitions else core
+    if node["type"] == "definition-ref":
+        node = next(one for one in definitions if one["ref"] == node["schema_ref"])
+    if not is_ninja(node) or {*schema.__pydantic_decorators__.model_validators} != {"_run_root_validator"}:
+        return None
+    core, models, fields, plans = node["schema"], dict(held), {}, {}
+    if core["type"] != "model" or core["schema"]["type"] != "model-fields":
+        return None
+    planner = _Planner(definitions, makes_objects)
+    try:
+        for name, field in core["schema"]["fields"].items():
+            key, inside = field.get("validation_alias", name), field["schema"]
+            if not isinstance(key, str):
+                return None
+            if key in models:
+                inside, plans[key] = planner.many(inside, models[key])
+            elif not _is_plain(inside):
+                return None
+            fields[name] = {**field, "schema": inside}
+    except _Left:
+        return None
+    writer = _writer(planner.instance(core, fields), None) if plans.keys() == models.keys() else None
+    return (writer, plans) if writer else None
+
+
 def planned(schema: Any, model: Any) -> Plan | None:
     """What a list of `schema` reads of a model."""
     writer = _of_model(schema, model, True, False) if _declared(schema) else None
@@ -196,7 +229,7 @@ def _is_plain(schema: Any) -> bool:
     if "serialization" in schema:
         return False
     inside = [schema[name] for name in ("schema", "items_schema", "keys_schema", "values_schema") if name in schema]
-    return schema["type"] in _PLAIN | {"nullable", "list", "dict"} and all(map(_is_plain, inside))
+    return schema["type"] in _PLAIN | {"default", "nullable", "list", "dict"} and all(map(_is_plain, inside))
 
 
 @cache
