@@ -7,12 +7,14 @@ model enforces (unique fields, validators, `clean()`, existing relations) holds 
 
 import json
 from collections.abc import Callable, Iterable
+from functools import lru_cache
 from typing import Any
 
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.db import models, transaction
 from django.db.models import Model, QuerySet
 from django.forms import modelform_factory
+from django.forms.models import apply_limit_choices_to_to_formfield
 from django.shortcuts import get_object_or_404
 from ninja import FilterSchema, Query, Schema, Status
 from ninja.errors import ConfigError, HttpError, ValidationError
@@ -24,13 +26,28 @@ from .routing import Router, paginate
 
 NOT_FILTERABLE = (models.ManyToManyField, models.JSONField, models.BinaryField, models.FileField)
 
+#: Where the fields are whose form fields depend on nothing else: others can read rows, or have code of their own.
+STEADY = ("django.db.models.fields", "django.db.models.fields.json")
+
+
+@lru_cache(maxsize=200)  # clients choose the names, among those of the model
+def _form(model: type[Model], names: tuple[str, ...]) -> tuple[Any, list[Any]]:
+    """The form of these fields, and those to make again each time."""
+    form = modelform_factory(model, fields=[*names])
+    fields = [model._meta.get_field(name) for name in form.base_fields]
+    return form, [field for field in fields if type(field).__module__ not in STEADY]
+
 
 def _save(model: type[Model], payload: Schema, instance: Model | None = None) -> Model:
     data = payload.dict(exclude_unset=True)
     for name, value in data.items():
         if isinstance(model._meta.get_field(name), models.JSONField) and value is not None:
             data[name] = json.dumps(value)  # forms expect the text
-    form = modelform_factory(model, fields=[*data])(data, instance=instance)
+    kind, others = _form(model, (*data,))
+    form = kind(data, instance=instance)
+    for field in others:
+        form.fields[field.name] = made = field.formfield()
+        apply_limit_choices_to_to_formfield(made)
     if not form.is_valid():
         fields = type(payload).model_fields
         raise ValidationError(

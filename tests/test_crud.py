@@ -2,12 +2,15 @@ from typing import Annotated, Any
 
 import pytest
 from django.contrib.auth.models import User
+from django.db import models
 from django.db.models import QuerySet
+from django.forms import modelform_factory
+from django.test.utils import isolate_apps
 from ninja import FilterLookup
 from ninja.errors import ConfigError
 
 from tests.shelf.models import Author, Book, Scan, Tag
-from unchained import API, FilterSchema, Header, Schema
+from unchained import API, FilterSchema, Header, Schema, crud
 from unchained.testing import TestClient
 
 pytestmark = pytest.mark.django_db
@@ -235,3 +238,73 @@ def test_users_have_a_password() -> None:
     api.crud(User, exclude=["password"], operations="R")
     User.objects.create(username="ann", password="x")
     assert "password" not in TestClient(api).get("/users/").json()["items"][0]
+
+
+def test_a_form_is_made_once_for_the_same_fields(author: Author, monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[Any] = []
+
+    def spy(model: Any, fields: list[str]) -> Any:
+        made.append(fields)
+        return modelform_factory(model, fields=fields)
+
+    monkeypatch.setattr("unchained.crud.modelform_factory", spy)
+    crud._form.cache_clear()
+    api = client()
+    ids = [
+        api.post("/books/", json={"title": title, "author_id": author.pk, "tags": []}).json()["id"] for title in "abc"
+    ]
+    assert made == [["title", "author", "tags"]]
+    for title in "de":
+        assert api.patch(f"/books/{ids[0]}", json={"title": title}).json()["title"] == title
+    assert api.patch(f"/books/{ids[0]}", json={"title": "b"}).status_code == 422
+    assert made == [["title", "author", "tags"], ["title"]]
+
+
+@isolate_apps("tests.shelf")
+def test_what_a_form_depends_on_is_read_each_time(author: Author) -> None:
+    seen, limited, choices, lengths = ["Ann"], ["Ann", "Bob"], ["One"], [9]
+
+    class Visible(models.Manager[Any]):
+        def get_queryset(self) -> QuerySet[Any]:
+            return super().get_queryset().filter(name__in=[*seen])
+
+    class Short(models.CharField):
+        def formfield(self, **options: Any) -> Any:
+            return super().formfield(**{**options, "max_length": lengths[0]})
+
+    class Writer(models.Model):
+        name = models.CharField(max_length=20)
+        objects = Visible()
+
+        class Meta:
+            app_label = "shelf"
+            db_table = Author._meta.db_table
+
+    class Novel(models.Model):
+        id = models.UUIDField(primary_key=True)
+        title = models.CharField(max_length=20, choices=lambda: [(one, one) for one in choices])
+        secret = Short(max_length=20)
+        author = models.ForeignKey(Writer, models.CASCADE, limit_choices_to=lambda: {"name__in": [*limited]})
+
+        class Meta:
+            app_label = "shelf"
+            db_table = Book._meta.db_table
+
+    book, bob = Book.objects.create(title="One", author=author), Author.objects.create(name="Bob")
+    api = API()
+    api.crud(Novel, operations="U")
+
+    def status(**values: Any) -> int:
+        return int(TestClient(api).patch(f"/novels/{book.pk}", json=values).status_code)
+
+    assert (status(author_id=author.pk), status(author_id=bob.pk)) == (200, 422)
+    seen[:] = ["Bob"]
+    assert (status(author_id=author.pk), status(author_id=bob.pk)) == (422, 200)
+    limited.clear()
+    assert status(author_id=bob.pk) == 422
+    assert (status(title="One"), status(title="Two")) == (200, 422)
+    choices[:] = ["Two"]
+    assert (status(title="One"), status(title="Two")) == (422, 200)
+    assert (status(secret="short"), status(secret="much longer")) == (200, 422)
+    lengths[0] = 20
+    assert status(secret="much longer") == 200
