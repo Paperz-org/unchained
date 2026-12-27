@@ -16,8 +16,9 @@ The answers are the same with and without these:
 | Django | Routes | They are tried one by one: the last of 400 costs more than a query |
 | Django | Forms with files | They are read in small pieces, even when they are whole in memory |
 | Django | Filters, `get`, `first`, and the text of queries | What they mean is worked out again each time, while only the values change. It is prepared once for each shape of query |
+| Django | The values of an `INSERT` | Each one goes through several methods, most of which give it back as it is. They are prepared a column at a time |
 | Django | `prefetch_related` | It makes a manager and a query for each object, only to keep a list in them |
-| Django | Objects made from a row | They go through all that `Model(...)` accepts |
+| Django | Objects made from a row, or with `Model(...)` | They go through all that `Model(...)` accepts, even with only the values of their columns |
 | Django | Sync streams and files | They are read to their end before any of it is sent, and are whole in memory |
 | Django | Passwords in async code | They are hashed on the event loop, where every other request waits: login, unknown users, `acreate_user` |
 | asgiref | A name that a `Local` does not have | Most that are looked for are missing, and each writes an error that no one reads |

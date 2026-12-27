@@ -15,9 +15,12 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext, suppress
 from functools import wraps
+from operator import attrgetter, is_
 from threading import Lock
+from types import NoneType
 from typing import Any, NamedTuple
 
+from django.db import models
 from django.db.models import Model, Q, lookups
 from django.db.models.expressions import Col
 from django.db.models.fields import related_lookups
@@ -606,13 +609,70 @@ def _first(self: Any) -> Any:
 # `INSERT`: the values are those of the objects, in the order of the fields
 
 
+#: What prepares the value of a field to be saved.
+_PREPARING = ("get_db_prep_save", "get_db_prep_value", "get_prep_value", "to_python")
+
+
+def _function(method: Any) -> Any:
+    return getattr(method, "__func__", method)
+
+
+def _preparing_of(field: Any) -> tuple[Any, ...]:
+    return tuple([_function(getattr(field, name)) for name in _PREPARING])
+
+
+#: By what prepares them, the values that Django gives to the database as they are, or through a method of `ops`.
+_AS_THEY_ARE: dict[tuple[Any, ...], tuple[type, str]] = {
+    _preparing_of(kind): (value, adapt)
+    for kind, value, adapt in (
+        (models.CharField, str, ""),
+        (models.TextField, str, ""),
+        (models.BooleanField, bool, ""),
+        (models.FloatField, float, ""),
+        (models.UUIDField, uuid.UUID, ""),
+        (models.IntegerField, int, "adapt_integerfield_value"),
+        (models.AutoField, int, "validate_autopk_value"),
+        (models.DateField, datetime.date, "adapt_datefield_value"),
+        (models.TimeField, datetime.time, "adapt_timefield_value"),
+    )
+}
+
+
+class _Saved(NamedTuple):
+    """How the values of a field are read and prepared, a column at a time."""
+
+    #: None when the field does something on saving, as `auto_now` does
+    read: Callable[[Any], Any] | None
+    #: the exact types of the values that need no call to the field
+    kinds: frozenset[type]
+    adapt: str
+    options: tuple[Any, ...]
+
+
+def _saved(field: Any, connection: Any) -> _Saved:
+    read = attrgetter(field.attname) if _function(field.pre_save) is models.Field.pre_save else None
+    target, foreign = field, models.ForeignKey.get_db_prep_save
+    while _function(target.get_db_prep_save) is foreign:
+        target = target.target_field
+    kind, adapt = _AS_THEY_ARE.get(_preparing_of(target), (None, ""))
+    if (
+        kind is None
+        or (kind is str and target is not field)  # an empty key can be NULL
+        or (kind is uuid.UUID and not connection.features.has_native_uuid_field)
+    ):
+        return _Saved(read, frozenset(), "", ())
+    options = (target.get_internal_type(),) if adapt == "adapt_integerfield_value" else ()
+    return _Saved(read, frozenset((kind, NoneType)), adapt, options)
+
+
 class _Insert(NamedTuple):
     sql: str
+    columns: list[_Saved]
     kept: list[Any]
 
 
 def _insert_shape(compiler: Any, kept: list[Any]) -> Any:
-    connection, query = compiler.connection, compiler.query
+    connection, query, kind = compiler.connection, compiler.query, type(compiler)
     exact: Any = InsertQuery
     if (
         type(query) is not exact
@@ -620,6 +680,8 @@ def _insert_shape(compiler: Any, kept: list[Any]) -> Any:
         or not query.fields
         or query.on_conflict is not None
         or connection.vendor == "oracle"  # it changes the values with `modify_insert_params`
+        or kind.pre_save_val is not _inserter.pre_save_val
+        or kind.prepare_value is not _inserter.prepare_value
     ):
         return None
     # several rows have a list for each column, whatever their number: see `UNNEST` in Django
@@ -627,7 +689,7 @@ def _insert_shape(compiler: Any, kept: list[Any]) -> Any:
     if are_many and not (connection.vendor == "postgresql" and compiler.returning_fields):
         return None
     kept += [connection.settings_dict, query.model, *query.fields, *(compiler.returning_fields or ())]
-    names = type(compiler), connection.alias, query.get_meta().db_table
+    names = kind, connection.alias, query.get_meta().db_table
     return "insert", *names, are_many, len(query.fields), tuple(map(id, kept))
 
 
@@ -638,37 +700,75 @@ def _insert(self: Any) -> Any:
     if found is None:
         return _django_insert(self)
     fields, objects = self.query.fields, self.query.objs
+    columns = [_saved(field, self.connection) for field in fields] if found is ... else found.columns
     # once only: this saves the files, and takes the time of `auto_now`. A column at a time, as Django
-    given = [[self.pre_save_val(field, one) for one in objects] for field in fields]
-    is_plain = not any(hasattr(value, "resolve_expression") for column in given for value in column)
+    given = [
+        [*map(column.read, objects)] if column.read else [self.pre_save_val(field, one) for one in objects]
+        for field, column in zip(fields, columns, strict=True)
+    ]
+    are_known = [{*map(type, values)} <= column.kinds for values, column in zip(given, columns, strict=True)]
+    is_plain = not any(
+        hasattr(value, "resolve_expression")
+        for values, is_known in zip(given, are_known, strict=True)
+        if not is_known
+        for value in values
+    )
     if is_plain and found is not ...:
-        params = _insert_params(self, given)
-        if not any(hasattr(value, "as_sql") for value in params):
+        params = _insert_params(self, columns, given, are_known)
+        if params is not None:
             self.returning_params = ()
             return [(found.sql, params)]
-    known = {id(field): iter(column) for field, column in zip(fields, given, strict=True)}
+    known = {id(field): iter(values) for field, values in zip(fields, given, strict=True)}
+    prepared: dict[int, list[Any]] = {id(field): [] for field in fields}
+
+    def prepare(field: Any, value: Any) -> Any:
+        made = _inserter.prepare_value(self, field, value)
+        prepared[id(field)].append(made)
+        return made
+
     self.pre_save_val = lambda field, _: next(known[id(field)])
+    self.prepare_value = prepare
     try:
         statements = _django_insert(self)
     finally:
-        del self.pre_save_val
+        del self.pre_save_val, self.prepare_value
     if is_plain and found is ...:
         # a field may write more than `%s`: its text can depend on the value
         own = any(hasattr(field, name) for field in fields for name in ("get_placeholder", "get_placeholder_sql"))
         new = None
         if not own and not self.returning_params and len(statements) == 1:
             ((sql, written),) = statements
-            new = _Insert(sql, kept) if _same(written, _insert_params(self, given)) else None
+            if _are_those(written, [*prepared.values()], len(objects) > 1):
+                new = _Insert(sql, columns, kept)
         _keep(key, new)
     return statements
 
 
-def _insert_params(compiler: Any, given: list[list[Any]]) -> tuple[Any, ...]:
-    fields = compiler.query.fields
-    columns = [
-        [compiler.prepare_value(field, value) for value in column] for field, column in zip(fields, given, strict=True)
-    ]
-    return tuple(columns if len(compiler.query.objs) > 1 else [column[0] for column in columns])
+def _insert_params(
+    compiler: Any, columns: list[_Saved], given: list[list[Any]], are_known: list[bool]
+) -> tuple[Any, ...] | None:
+    """The parameters, or None when a field makes an expression of a value."""
+    connection, params = compiler.connection, list[Any]()
+    for field, column, values, is_known in zip(compiler.query.fields, columns, given, are_known, strict=True):
+        if not is_known:
+            save = field.get_db_prep_save
+            values = [save(value, connection=connection) for value in values]
+            if any(hasattr(value, "as_sql") for value in values):
+                return None
+        elif column.adapt:
+            adapt = getattr(connection.ops, column.adapt)
+            values = [adapt(value, *column.options) for value in values]
+        params.append(values)
+    return tuple(params if len(compiler.query.objs) > 1 else [value for (value,) in params])
+
+
+def _are_those(written: Any, prepared: list[list[Any]], are_many: bool) -> bool:
+    """Whether the parameters are the prepared values themselves: some, as those of JSON, are never equal."""
+    params = written if are_many else [[value] for value in written]
+    return len(params) == len(prepared) and all(
+        type(values) is list and len(values) == len(column) and all(map(is_, values, column))
+        for values, column in zip(params, prepared, strict=True)
+    )
 
 
 def _forgetting(change: Any) -> Any:
