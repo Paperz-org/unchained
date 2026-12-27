@@ -85,7 +85,7 @@ OPTIONAL = (
     ),
     Patch(
         "django.streaming",
-        ("django.http.response.StreamingHttpResponse.__aiter__", "django.http.response.FileResponse.block_size"),
+        ("django.http.response.StreamingHttpResponse.__aiter__",),
         "A sync stream, or a file, is read to its end before any of it is sent.",
     ),
     Patch(

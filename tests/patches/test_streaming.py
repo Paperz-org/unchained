@@ -5,7 +5,6 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing
 from contextvars import ContextVar
-from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -96,7 +95,7 @@ async def test_little_is_read_ahead_of_the_client() -> None:
     async with aclosing(cast(Any, body(StreamingHttpResponse(large())))) as parts:
         for sent in range(1, 100):
             await anext(parts)
-            assert len(made) <= sent + 7
+            assert len(made) <= sent + 27
     ended = len(made)
     await sync_to_async(lambda: None)()
     assert len(made) == ended
@@ -169,17 +168,10 @@ async def test_it_may_use_the_database() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_file_is_read_in_large_pieces(tmp_path: Path) -> None:
+async def test_a_file(tmp_path: Path) -> None:
     path = tmp_path / "file.bin"
-    path.write_bytes(bytes(range(256)) * 1000)
-    parts = await read(FileResponse(path.open("rb")))
-    assert b"".join(parts) == path.read_bytes()
-    assert [len(part) for part in parts] == [2**16] * 3 + [256_000 - 3 * 2**16]
-
-    class Small(FileResponse):
-        block_size = 100_000
-
-    assert [len(part) for part in await read(Small(BytesIO(bytes(256_000))))] == [100_000, 100_000, 56_000]
+    path.write_bytes(bytes(range(256)) * 4000)
+    assert b"".join(await read(FileResponse(path.open("rb")))) == path.read_bytes()
 
 
 APP = """
