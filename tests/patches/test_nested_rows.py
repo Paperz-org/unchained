@@ -8,6 +8,7 @@ import msgspec
 import pytest
 from django.db import connection, models
 from django.db.models import Prefetch, QuerySet
+from django.db.models.expressions import RawSQL
 from django.db.models.signals import post_init
 from django.test.utils import CaptureQueriesContext, isolate_apps
 from pydantic import Field
@@ -117,6 +118,17 @@ def test_only_what_is_read_is_asked() -> None:
     assert rows[3] == {"title": "Book 3", "author": {"name": "Author 1"}, "tags": [{"name": name} for name in "abc"]}
     assert "secret" not in books
     assert "extra" not in books
+
+
+def test_owners_as_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As Django 6.2 asks for them."""
+
+    def extra(self: Any, select: dict[str, str]) -> Any:
+        return self.annotate(**{name: RawSQL(text, ()) for name, text in select.items()})
+
+    expected, _ = both(Listed, everything)
+    monkeypatch.setattr(QuerySet, "extra", extra)
+    assert both(Listed, everything)[0] == expected
 
 
 def test_from_the_other_side() -> None:

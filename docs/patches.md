@@ -20,7 +20,7 @@ The answers are the same with and without these:
 | Django | Objects made from a row | They go through all that `Model(...)` accepts |
 | asgiref | Threads | One is started, then ended, for each request with sync code |
 | django-ninja | What a request sends | It goes through Python code that is there for the objects of Django |
-| django-ninja | Answers | Objects become dictionaries, one by one, then JSON |
+| django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are |
 
 `Unchained` also has its own request handler, a class that inherits from Django's. It goes to a thread only for

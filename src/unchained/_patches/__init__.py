@@ -101,7 +101,7 @@ OPTIONAL = (
     Patch(
         "ninja.output",
         ("ninja.operation.Operation._result_to_response",),
-        "Objects become dictionaries, one by one, then JSON.",
+        "Objects are made, wrapped, then read one by one, when their columns are all that is needed.",
     ),
 )
 

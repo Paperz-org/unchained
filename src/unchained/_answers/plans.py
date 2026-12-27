@@ -138,6 +138,12 @@ def _is_usual(kind: Any) -> bool:
     return all(getattr(kind, name) is getattr(QuerySet, name) for name in names)
 
 
+def _added(query: Any) -> list[str]:
+    """The columns that tell whose each object is: Django moves them from `extra` to annotations in 6.2."""
+    names = (*vars(query).get("extra", ()), *query.annotations)
+    return [name for name in names if name.startswith("_prefetch_related_val_")]
+
+
 def _is_open(asked: Any) -> bool:
     """Whether a query was not read, and gives the objects of its model with nothing more."""
     query, state = asked.query, vars(asked)
@@ -147,7 +153,8 @@ def _is_open(asked: Any) -> bool:
         and state["_result_cache"] is None
         and state["_iterable_class"] is ModelIterable
         and query.default_cols
-        and not (query.distinct or query.combinator or query.annotations or query.extra or query.select_for_update)
+        and not (query.distinct or query.combinator or query.annotations or query.select_for_update)
+        and not vars(query).get("extra")
         and query.deferred_loading == (frozenset(), True)
     )
 
@@ -251,7 +258,7 @@ def _related_query(model: Any, name: str, key: Any, keys: list[Any], db: str) ->
     asked = asked.using(asked._db or db)
     if type(found) is ManyToManyDescriptor:
         asked, owner_of, owned_by, *_ = manager.get_prefetch_querysets(keys, [asked])
-        (column,) = asked.query.extra
+        (column,) = _added(asked.query)
         # Django compares what the database has, which may be a text for a UUID
         owners = {owned_by(SimpleNamespace(**{key: one})): one for one in keys}
         return asked, column, lambda value: owners[owner_of(SimpleNamespace(**{column: value}))]
@@ -263,7 +270,7 @@ def _read(asked: Any, plan: Plan, by: str = "") -> tuple[list[dict[str, Any]], l
     """The dictionaries, and the value of a column for each."""
     query = asked.query.clone()
     query.select_related = _joined(plan) or False
-    is_added = by in query.extra
+    is_added = by in _added(query)
     query.deferred_loading = _loading(plan, "" if is_added else by)
     compiler = query.get_compiler(using=asked.db)
     rows: list[Any] = [*compiler.results_iter(compiler.execute_sql())]
