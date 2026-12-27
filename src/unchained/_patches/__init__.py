@@ -84,6 +84,16 @@ OPTIONAL = (
         recent=("django.db.models.base.ModelState.__del__",),
     ),
     Patch(
+        "django.streaming",
+        ("django.http.response.StreamingHttpResponse.__aiter__", "django.http.response.FileResponse.block_size"),
+        "A sync stream, or a file, is read to its end before any of it is sent.",
+    ),
+    Patch(
+        "django.passwords",
+        ("django.contrib.auth.hashers.acheck_password", "django.contrib.auth.apps.AuthConfig.ready"),
+        "Hashing a password takes a large part of a second, during which no other request of the server goes on.",
+    ),
+    Patch(
         "asgiref",
         ("asgiref.sync.SyncToAsync.context_to_thread_executor",),
         "A thread is started, then ended, for each request with sync code.",
