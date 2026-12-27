@@ -26,6 +26,7 @@ from psycopg._copy_base import TextFormatter, _parse_row_text
 from psycopg._queries import PostgresClientQuery, _split_query
 from psycopg.adapt import AdaptersMap, Loader, PyFormat, Transformer
 from psycopg.pq import DiagnosticField, Format, TransactionStatus
+from psycopg.types.array import ListDumper, _get_needs_quotes_regexp
 from psycopg.types.numeric import Int2, Int4, Int8
 from psycopg.types.string import BytesDumper
 from sqlalchemy.dialects.postgresql.psycopg import PGDialectAsync_psycopg
@@ -329,6 +330,30 @@ class _Bytes(BytesDumper):
         return b" E'\\" + self.dump(obj) + b"'"
 
 
+class _List(ListDumper):
+    """The rows of an `INSERT` are a list for each column: psycopg looks in each value for what needs quotes."""
+
+    def dump(self, obj: list[Any]) -> Any:
+        if self.sub_dumper is None or not obj or any(issubclass(kind, list) for kind in {*map(type, obj)}):
+            return super().dump(obj)
+        write = self.sub_dumper.dump
+        texts: list[Any] = [None if item is None else write(item) for item in obj]
+        delimiter = self.delimiter
+        if self.oid and None not in texts:
+            # quotes around all of them are read alike. Without a type, the text itself can be what is wanted
+            text = (b'"%b"' % delimiter).join(texts)
+            if b"\\" not in text and text.count(b'"') == 2 * (len(texts) - 1):
+                return b'{"%b"}' % text
+        needs_quotes = _get_needs_quotes_regexp(delimiter).search
+        return b"{%b}" % delimiter.join(
+            [b"NULL" if text is None else _quoted(text) if needs_quotes(text) else text for text in texts]
+        )
+
+
+def _quoted(text: Any) -> bytes:
+    return b'"%b"' % bytes(text).replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+
+
 class Info:
     """`connection.info`"""
 
@@ -387,6 +412,8 @@ class Connection:
         read_as_text(real, _OTHERS)
         for kind in (bytes, bytearray, memoryview, psycopg.Binary):
             self.adapters.register_dumper(kind, _Bytes)
+        if self.adapters.get_dumper(list, PyFormat.TEXT) is ListDumper:
+            self.adapters.register_dumper(list, _List)
 
     def use(self, timezone: Any) -> None:
         """Django has dates in its own timezone, or without any. asyncpg only has them in UTC."""
