@@ -12,7 +12,7 @@ import pytest
 
 import unchained
 
-from .servers import ok, probe, serving, write
+from .servers import STUCK, ok, probe, serving, write
 
 ROOT = Path(__file__).parent.parent
 
@@ -44,7 +44,10 @@ def test_with_each_engine(engine: str, driver: str) -> None:
     if driver == "asyncpg":
         pytest.importorskip("asyncpg")
     options = ("-p", "no:django", "-p", "no:xdist", "-o", "addopts=", "-q")
-    ok("python", "-m", "pytest", *options, "tests/asyncdb", cwd=ROOT, DATABASE=engine, DRIVER=driver, **server(engine))
+    # hundreds of tests: each one can be stuck, and all of them can only be slow
+    limit = ("-o", f"faulthandler_timeout={STUCK}", "-o", "faulthandler_exit_on_timeout=true")
+    env = {"DATABASE": engine, "DRIVER": driver, **server(engine)}
+    ok("python", "-m", "pytest", *options, *limit, "tests/asyncdb", cwd=ROOT, stuck=None, **env)
 
 
 def test_it_needs_nothing_of_unchained(tmp_path: Path) -> None:

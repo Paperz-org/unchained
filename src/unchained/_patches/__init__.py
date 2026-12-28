@@ -3,8 +3,8 @@ What unchained changes in the libraries it is made of: all of it is listed here,
 
 Two kinds:
 
-- `OPTIONAL` ones only make requests faster: the answers stay the same. They are applied when unchained is
-  imported. `UNCHAINED_PATCHES=0` leaves them out, for instance to know whether a bug comes from one of them.
+- `OPTIONAL` ones only make requests faster. Each module says what else it changes, and `docs/patches.md` what a project
+  may notice. They are applied when unchained is imported. `UNCHAINED_PATCHES=0` leaves them out, for instance to know whether a bug comes from one of them.
 - `NEEDED` ones are for what unchained does and the library does not. They are applied by what needs them.
 
 `tests/test_patches.py` compares the libraries with and without unchained: one that is not listed fails there.

@@ -33,13 +33,13 @@ def environment(**extra: str) -> dict[str, str]:
     }
 
 
-def run(*command: str, cwd: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+def run(*command: str, cwd: Path, stuck: float | None = STUCK, **extra: str) -> subprocess.CompletedProcess[str]:
     env = environment(PYTHONFAULTHANDLER="1", **extra)
     with subprocess.Popen(
         command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     ) as process:
         try:
-            output, errors = process.communicate(timeout=STUCK)
+            output, errors = process.communicate(timeout=stuck)
         except subprocess.TimeoutExpired as error:
             process.send_signal(signal.SIGABRT)  # Python then says where each thread is
             error.add_note("\n".join(process.communicate()))
@@ -47,8 +47,8 @@ def run(*command: str, cwd: Path, **extra: str) -> subprocess.CompletedProcess[s
     return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
-def ok(*command: str, cwd: Path, **extra: str) -> str:
-    done = run(*command, cwd=cwd, **extra)
+def ok(*command: str, cwd: Path, stuck: float | None = STUCK, **extra: str) -> str:
+    done = run(*command, cwd=cwd, stuck=stuck, **extra)
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout + done.stderr
 
@@ -62,7 +62,9 @@ def write(folder: Path, source: str, name: str = "main.py") -> Path:
 
 def probe(folder: Path, code: str, **env: str) -> Any:
     """What `code` leaves in `result`, run next to main.py."""
-    return json.loads(ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, **env))
+    return json.loads(
+        ok("python", "-c", f"{dedent(code)}\nimport json; print(json.dumps(result))", cwd=folder, stuck=STUCK, **env)
+    )
 
 
 # a range for each process, below the ports the system hands out: tests that run at once do not share any

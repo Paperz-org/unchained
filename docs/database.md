@@ -89,7 +89,7 @@ Only the columns that the schema reads are asked for, and the answer is made fro
 model. A long text that the schema leaves out is never read.
 
 The objects are still made when they matter: a schema with `resolve_` methods, a file, a queryset with `only`,
-`annotate` or `distinct`, a page of `@paginate`, a queryset or a model that changes how objects are loaded, or a
+`annotate` or `distinct`, a queryset or a model that changes how objects are loaded, or a
 listener of `pre_init` or `post_init`.
 
 Give an order to a list when its order matters. Without `order_by`, or when several objects are equal in it, the
@@ -139,6 +139,8 @@ Only the queries let the event loop go. What else blocks in that function, such 
 calculation, stops all the other requests; it goes in `sync_to_async`, which takes a thread. This is also true of
 your `save()` methods and signal receivers, which `asave()` runs on the event loop.
 
+In that code, `async_to_sync(..., force_new_loop=True)` runs in another thread, outside of the current transaction.
+
 ## Connections
 
 Each process has a pool for async code. Sync views have Django's connections, one per thread, or
@@ -153,6 +155,9 @@ Each process has a pool for async code. Sync views have Django's connections, on
 
 `CONN_HEALTH_CHECKS=True` checks a connection each time it is used. Without it, the first query after a restart
 of the database fails, and the next ones get a new connection.
+
+`CONN_MAX_AGE` is for sync code: its thread keeps the connection for the next requests, with what `SET` changed. Use
+`CONN_HEALTH_CHECKS=True` with it.
 
 ## PostgreSQL drivers
 
