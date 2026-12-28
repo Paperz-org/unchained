@@ -1,11 +1,30 @@
-"""Which connections the code uses: those of its task, or, where Django does it, those of its thread."""
+"""
+Which connections the code uses: those of its task, or, where Django does it, those of its thread.
+
+What Django does (5.2 to 6.1): `django.db.connections` has one connection per thread. An async method of the ORM, such
+as `aget`, calls the sync one with `sync_to_async`, in the thread of the request.
+
+The problem: a trip to a thread for each query, and an async driver is of no use.
+
+Ours, once `install` has replaced these two names: the async methods call `run_sync`. It runs the sync method on the
+event loop, in a greenlet that steps aside while the async driver waits, see `bridge.py`. `connections` then gives the
+connection of the task: a `Scope`, for one query or for a transaction. When a database has no async driver, or when sync
+code further up has its own connection, `run_sync` is `sync_to_async`, and `connections` those of the thread: nothing
+changes.
+
+What it changes, with async drivers only:
+
+- Two queries of a request may use two connections, unless they are in a transaction: what `SET` changes does not last.
+- The code of the project that the ORM calls, `save()` or the receivers of signals, runs on the event loop. The queries
+  let it go; anything else that blocks there stops the other requests.
+"""
 
 import asyncio
 import sys
 import threading
 from collections import deque
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from functools import cache, partial
 from types import SimpleNamespace
 from typing import Any, ParamSpec, TypeVar, cast
@@ -199,7 +218,11 @@ async def run_sync(function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) 
 
 
 def _sync_to_async(function: Any = None, **options: Any) -> Any:
-    """What Django's ORM calls instead of asgiref's."""
+    """
+    What Django's ORM calls in place of `asgiref.sync.sync_to_async`.
+
+    Django never gives it options there. All it calls uses the database, so `thread_sensitive` is always meant.
+    """
 
     async def call(*args: Any, **kwargs: Any) -> Any:
         return await run_sync(function, *args, **kwargs)
@@ -208,6 +231,7 @@ def _sync_to_async(function: Any = None, **options: Any) -> Any:
 
 
 def install() -> None:
+    """Replace what this module is about, once Django has its apps. A second call does nothing."""
     from django.contrib.sessions.backends import db as sessions
     from django.db.models import base, query
     from django.db.models.fields import related_descriptors
@@ -228,7 +252,12 @@ def install() -> None:
     running_loop = asyncio.get_running_loop
 
     def get_running_loop() -> asyncio.AbstractEventLoop:
-        """For Django's guard against sync queries in async code: bridged code may do them."""
+        """
+        `asyncio.get_running_loop`, for `async_unsafe` of Django alone, which refuses sync queries where there is a
+        loop.
+
+        In code that is bridged there is one, and the queries let it go: they are not refused.
+        """
         if is_bridged():
             raise RuntimeError("no running event loop")
         return running_loop()
@@ -239,7 +268,24 @@ def install() -> None:
     call = AsyncToSync.__call__
 
     def async_to_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """From bridged code, for instance a signal with an async receiver, the loop is at hand."""
-        return wait(self.awaitable(*args, **kwargs)) if is_bridged() else call(self, *args, **kwargs)
+        """
+        `AsyncToSync.__call__`, which refuses to run in the thread of an event loop: it would wait for itself.
+
+        Bridged code can wait there, for instance to send a signal that has an async receiver. With `force_new_loop`,
+        the loop is made in another thread, as asgiref does. It is given no transaction: a connection belongs to one
+        loop.
+        """
+        if not is_bridged():
+            return call(self, *args, **kwargs)
+        if not self.force_new_loop:
+            return wait(self.awaitable(*args, **kwargs))
+
+        def alone() -> Any:
+            current.set(None)
+            _held.set(None)
+            task_loop.set(None)
+            return call(self, *args, **kwargs)
+
+        return wait(running_loop().run_in_executor(None, copy_context().run, alone))
 
     AsyncToSync.__call__ = async_to_sync  # type: ignore[method-assign]
