@@ -1,4 +1,17 @@
-"""Whether the client leaves while a request is answered."""
+"""
+Whether the client leaves while a request is answered.
+
+What Django does: `ASGIHandler.handle` starts a task that waits for the client to leave, before the view, and cancels
+one when the other ends. It is two tasks in 5.2 and 6.0, and `asyncio.TaskGroup` in 6.1.
+
+The problem: most answers are ready before that task has begun. To make it and end it is a part of a small answer.
+
+Ours: `Listening`, in place of the `TaskGroup`. It makes the task the first time the answer waits for something. When
+the client leaves, or the server stops, the view is cancelled and the errors are given as `TaskGroup` does.
+
+What it costs: nothing known. A client that leaves is noticed at the same time, since a task can't start before the
+answer waits either.
+"""
 
 import asyncio
 import sys
@@ -8,10 +21,7 @@ from typing import Any, Self
 
 class Listening:
     """
-    The `TaskGroup` in which Django answers while it waits for the client to leave.
-
-    Its task starts the first time the answer waits for something: nothing is noticed before, with
-    Django's too. Most small answers never do.
+    The `TaskGroup` in which Django answers while it waits for the client to leave: one task, and one view.
     """
 
     def __init__(self) -> None:

@@ -11,7 +11,7 @@ from collections.abc import Callable
 from functools import cached_property, lru_cache
 from inspect import getattr_static
 from operator import attrgetter, is_
-from types import FunctionType, MethodType
+from types import FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType
 from typing import Any
 
 from django.utils import functional
@@ -35,18 +35,24 @@ def is_own(thing: Any, *libraries: str) -> bool:
     Whether using `thing`, a function, a method, a property or a plain value, only runs code of Django, or of `libraries`.
 
     A function keeps the module it was written in, whoever it is given to. One that wraps another has it in
-    `__wrapped__`: both must be known.
+    `__wrapped__`: both must be known. Only `type(thing)` is asked first: a wrapper can answer anything else as what it
+    wraps does, even `isinstance`.
     """
     while holder := _HOLDERS.get(type(thing)):
         thing = holder(thing)
     while type(thing) is FunctionType:
-        if thing.__globals__.get("__name__", "").partition(".")[0] not in (*_KNOWN, *libraries):
+        if not _is_known(thing.__globals__.get("__name__", ""), libraries):
             return False
         if (thing := vars(thing).get("__wrapped__")) is None:
             return True
-    if callable(thing) or hasattr(type(thing), "__get__"):  # an object of a class, such as the field of a model
-        return type(thing).__module__.partition(".")[0] in (*_KNOWN, *libraries)
-    return True
+    kind = thing if type(thing) is type else type(thing)
+    if kind in (GetSetDescriptorType, MemberDescriptorType):  # a value, in a slot
+        return True
+    return _is_known(kind.__module__, libraries) or not (callable(thing) or hasattr(type(thing), "__get__"))
+
+
+def _is_known(module: str, libraries: tuple[str, ...]) -> bool:
+    return module.partition(".")[0] in (*_KNOWN, *libraries)
 
 
 def is_own_class(kind: Any, *libraries: str) -> bool:
@@ -57,8 +63,7 @@ def is_own_class(kind: Any, *libraries: str) -> bool:
 @lru_cache(maxsize=256)
 def _is_own_class(kind: Any, libraries: tuple[str, ...]) -> bool:
     return all(
-        parent.__module__.partition(".")[0] in (*_KNOWN, *libraries)
-        and all(is_own(one, *libraries) for one in vars(parent).values() if type(one) in (FunctionType, *_HOLDERS))
+        _is_known(parent.__module__, libraries) and all(is_own(one, *libraries) for one in [*vars(parent).values()])
         for parent in kind.__mro__
         if parent is not object
     )

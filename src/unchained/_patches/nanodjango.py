@@ -1,8 +1,19 @@
 """
 nanodjango, without its limit of one app per process.
 
-Django has one set of settings, models and admin per process: the first app sets it up, the
-next ones share it. Each has its own urls. nanodjango has no types: see the stub.
+What nanodjango does (0.18): `Django.__init__` sets Django up for its app and refuses a second one. The views go to a
+global list, `nanodjango.app.urlpatterns`. `get_contrib_plugins` loads each plugin, even for a package that is not
+there.
+
+The problem: tests have many apps, and Django has one set of settings, models and admin per process. The plugin for
+ninja loads `black` in each server, which makes the start slower.
+
+Ours: the first app sets Django up, and the next ones share it. Each has its own urls: the global list is replaced while
+nanodjango adds to it, and the handler of a second app gives its own to its requests. The plugins of packages that are
+not installed are replaced by empty modules.
+
+What it changes: an app after the first can't have other settings, which is an error. `nanodjango convert` does not know
+the API of ninja any more. nanodjango has no types: see the stub.
 """
 
 import sys
@@ -70,6 +81,7 @@ class Django(nanodjango.Django):
         self._urls = []
 
     def _config(self, _settings):
+        """nanodjango's, with an error that says what to do about a user model."""
         try:
             super()._config(_settings)
         except ImproperlyConfigured as error:
@@ -91,6 +103,7 @@ class Django(nanodjango.Django):
                 internals.urlpatterns = before
 
     def route(self, pattern, include=None, **options):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """nanodjango's, which adds to its global list twice: for an `include`, and once it has the view."""
         with self._own_urls():
             register = super().route(pattern, include, **options)
 
@@ -101,6 +114,7 @@ class Django(nanodjango.Django):
         return decorate
 
     def _prepare(self, is_prod=False):
+        """nanodjango's, which adds the urls of the app, then leaves the app config without its module of models."""
         with self._own_urls():
             # removed by the first app that is prepared, when there are no models
             settings.MIGRATION_MODULES.setdefault(self.app_name, f"{self.app_name}.migrations")

@@ -18,6 +18,7 @@ MAIN = """
     from asgiref.sync import iscoroutinefunction
     from django.contrib.sessions.middleware import SessionMiddleware
     from django.http import StreamingHttpResponse
+    from django.template.response import TemplateResponse
     from django.utils.deprecation import MiddlewareMixin
     from unchained import Request, Unchained
 
@@ -49,24 +50,47 @@ MAIN = """
             seen.append("view")
 
     class Quick(Plain):
-        blocks = False
+        unchained_blocks = False
 
         def process_view(self, request, view, args, kwargs):
             seen.append("quick view")
 
     class QuickLast(Quick):
+        unchained_blocks = False
+
         def process_request(self, request):
             seen.append("last in")
 
     class Saves(Plain):
-        def blocks(self, request):
+        def unchained_blocks(self, request):
             seen.append(f"asked for {request.path}")
             return True
 
     class QuickInDjango62(Quick):
         async_capable = False
+        unchained_blocks = False
+
+    class SaysNothing(Quick):
+        "It may do more than what it inherits from."
+
+    class OtherWord(Plain):
+        "Its own idea of what blocks."
+        blocks = False
+
+    class OtherMethod(Plain):
+        def blocks(self, address):
+            return False
+
+    class Renders(Quick):
+        unchained_blocks = False
+
+        def process_template_response(self, request, response):
+            response.context_data = {"name": "Ann"}
+            return response
 
     class Around(Quick):
+        unchained_blocks = False
+
         def __call__(self, request):
             return super().__call__(request)
 
@@ -93,6 +117,11 @@ MAIN = """
     @app.route("/page", name="page")
     async def page(request):
         return "page"
+
+    @app.route("/template", name="template")
+    async def template(request):
+        from django.template import engines
+        return TemplateResponse(request, engines["django"].from_string("Hello {{ name }}"))
 
     @app.get("/slow")
     async def slow() -> None:
@@ -208,8 +237,10 @@ def test_middleware_that_says_it_never_waits(tmp_path: Path, extra: tuple[str, .
 
 
 @pytest.mark.patches
-@pytest.mark.parametrize("extra", [("Quick", "Plain"), ("Around",)])
-def test_one_that_may_wait_takes_the_others_along(tmp_path: Path, extra: tuple[str, ...]) -> None:
+@pytest.mark.parametrize(
+    "extra", [("Quick", "Plain"), ("Around",), ("SaysNothing",), ("OtherWord",), ("OtherMethod",), ("Mine", "Quick")]
+)
+def test_one_that_may_wait_goes_to_the_thread(tmp_path: Path, extra: tuple[str, ...]) -> None:
     write(tmp_path, source(*extra))
     assert asked(tmp_path, "[status, 0 < trips['all'] <= 5]") == [200, True]
 
@@ -223,10 +254,50 @@ def test_steps_that_never_wait_come_in_the_same_order(tmp_path: Path) -> None:
     ]
 
 
+def test_a_step_for_templates(tmp_path: Path) -> None:
+    write(tmp_path, source("Renders"))
+    with serving("uvicorn", "main:app", "--port", "PORT", cwd=tmp_path) as client:
+        assert client.get("/template").text == "Hello Ann"
+
+
 @pytest.mark.patches
-def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
+@pytest.mark.parametrize("setting", ["SESSION_ENGINE", "MESSAGE_STORAGE"])
+def test_what_a_middleware_uses_may_wait_too(tmp_path: Path, setting: str) -> None:
+    """A session or messages of the project: only those of Django are known."""
+    write(
+        tmp_path,
+        """
+        import threading
+        from django.contrib.messages.storage.cookie import CookieStorage
+        from django.contrib.sessions.backends.signed_cookies import SessionStore as Signed
+
+        seen = []
+
+        class SessionStore(Signed):
+            def __init__(self, key=None):
+                seen.append(threading.current_thread() is threading.main_thread())
+                super().__init__(key)
+
+        class Storage(CookieStorage):
+            def update(self, response):
+                seen.append(threading.current_thread() is threading.main_thread())
+                return super().update(response)
+        """,
+        "own.py",
+    )
+    value = {"SESSION_ENGINE": "own", "MESSAGE_STORAGE": "own.Storage"}[setting]
+    write(tmp_path, source().replace("app = Unchained(", f"app = Unchained({setting}={value!r}, "))
+    assert asked(tmp_path, "[status, __import__('own').seen]") == [200, [False, False]]
+
+
+@pytest.mark.patches
+@pytest.mark.parametrize(
+    "says", [("never", "never", "never"), ("nothing", "never", "asks"), ("asks", "own", "nothing")]
+)
+def test_steps_in_a_loop_do_as_django(tmp_path: Path, says: tuple[str, ...]) -> None:
+    """Whatever each one says of itself, and with one between them that has its own `__acall__`."""
     write(tmp_path, "urlpatterns = []")
-    script = """
+    script = f"""
     import asyncio, itertools, logging
     from django.conf import settings
     settings.configure(ROOT_URLCONF="main")
@@ -235,21 +306,30 @@ def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
     from django.core.handlers.exception import convert_exception_to_response
     from django.http import Http404, HttpRequest, HttpResponse
     from django.utils.deprecation import MiddlewareMixin
-    from unchained._patches.django.middleware import Direct
+    from unchained._patches.django.middleware import _grouped
 
-    def step(name, asking, answering):
+    def step(name, asking, answering, says):
         class Step(MiddlewareMixin):
             def process_request(self, request):
-                seen.append(f"{name} in")
+                seen.append(f"{{name}} in")
                 if asking == "raises":
                     raise PermissionDenied
                 return HttpResponse(name) if asking == "answers" else None
 
             def process_response(self, request, response):
-                seen.append(f"{name} out {response.status_code}")
+                seen.append(f"{{name}} out {{response.status_code}}")
                 if answering == "raises":
                     raise Http404
                 return HttpResponse(name, status=201) if answering == "replaces" else response
+
+        if says == "never":
+            Step.unchained_blocks = False
+        elif says == "asks":
+            Step.unchained_blocks = lambda self, request: answering != "raises"
+        elif says == "own":
+            async def __acall__(self, request, original=Step.__acall__):
+                return await original(self, request)
+            Step.__acall__ = __acall__
         return Step
 
     async def view(request):
@@ -258,32 +338,65 @@ def test_steps_in_a_loop_do_as_django(tmp_path: Path) -> None:
             raise PermissionDenied
         return HttpResponse("view")
 
-    def chain(steps, direct):
+    def chain(steps, ours):
         handler = convert_exception_to_response(view)
         for number, how in enumerate(steps):
-            kind = step(str(number), *how)
-            if direct and number != 1:  # one that is not in the loop, between those that are
-                kind = type("Fast", (Direct, kind), {})
-            handler = convert_exception_to_response(kind(handler))
+            kind = step(str(number), *how, {says}[number])
+            handler = convert_exception_to_response((_grouped(kind, None) if ours else kind)(handler))
         return handler
 
     hows = [*itertools.product(["", "raises", "answers"], ["", "raises", "replaces"])]
     different, count = [], 0
-    for steps in itertools.product(hows, repeat=3):
-        for fails in (False, True):
-            found = []
-            for direct in (False, True):
-                seen = []
-                request = HttpRequest()
-                request.fails = fails
-                response = asyncio.run(chain(steps, direct)(request))
-                found.append((seen, response.status_code, response.content))
-            count += 1
-            if found[0] != found[1]:
-                different.append([steps, found])
+
+    async def everything():
+        global seen, count
+        for steps in itertools.product(hows, repeat=3):
+            for fails in (False, True):
+                found = []
+                for ours in (False, True):
+                    seen = []
+                    request = HttpRequest()
+                    request.fails = fails
+                    response = await chain(steps, ours)(request)
+                    found.append((seen, response.status_code, response.content))
+                count += 1
+                if found[0] != found[1]:
+                    different.append([str(steps), str(found)])
+
+    asyncio.run(everything())
     result = [count, different[:3]]
     """
     assert probe(tmp_path, script) == [1458, []]
+
+
+@pytest.mark.patches
+@pytest.mark.parametrize("extra", ["", "Plain", "Mine", "SaysNothing", "OwnAsync"])
+def test_a_task_that_outlives_the_request_has_a_thread(tmp_path: Path, extra: str) -> None:
+    write(
+        tmp_path,
+        source(*filter(None, [extra]))
+        + """
+    from asgiref.sync import sync_to_async
+
+    @app.get("/starts")
+    async def starts() -> None:
+        async def later():
+            await starts.answered.wait()
+            return await sync_to_async(lambda: "done")()
+
+        starts.task = asyncio.create_task(later())
+""",
+    )
+    script = f"""{ASK}
+    async def everything():
+        main.starts.answered = asyncio.Event()
+        await ask("/api/starts")
+        main.starts.answered.set()
+        return await main.starts.task
+
+    result = asyncio.run(everything())
+    """
+    assert probe(tmp_path, script, PYTHONWARNINGS="ignore") == "done"
 
 
 def test_the_order_is_the_same(tmp_path: Path) -> None:

@@ -1,59 +1,118 @@
 """
 asgiref, which decides where sync code runs: the threads of requests, kept for the next ones, and its `Local`.
 
-It makes a thread for each request that has sync code, and ends it with the request. A request of ours brings its
-own. Only a name that a `Local` does not have is a change of asgiref itself.
+What asgiref does (3.14): Django opens a `ThreadSensitiveContext` around each request. The first time the request has
+sync code to run, `SyncToAsync.__call__` makes a `ThreadPoolExecutor` of one thread and notes it in
+`SyncToAsync.context_to_thread_executor`. `ThreadSensitiveContext.__aexit__` waits for its work, then ends it.
+
+The problem: to start and end a thread costs more than most sync views, and its database connection goes with it, so
+`CONN_MAX_AGE` has no effect.
+
+Ours: `RequestThread` is an executor noted at that same place, so asgiref uses it and ends it as its own. It takes a
+thread that waits in `_workers`, and gives it back at the end. A thread only goes back once it has looked at itself
+and found nothing of the request: no transaction, no work still going on, its connections closed as Django does. Any
+other one ends, as asgiref's would.
+
+What it changes: threads serve several requests, as they do with WSGI, and no longer a single one.
+
+- What a request leaves in a `threading.local` is there for a later one. Context variables, and all that Django
+  keeps, such as the language, the time zone and the urls, are not concerned: they belong to the request.
+- `CONN_MAX_AGE` works, with what comes with it: a connection stays open while its thread waits, and keeps what
+  `SET` changed. If the database cuts it meanwhile, the next request fails, unless `CONN_HEALTH_CHECKS` is on.
+
+Only a name that a `Local` does not have is a change of asgiref itself.
 """
 
-import asyncio
 import os
 from collections import deque
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from functools import partial
 from threading import get_ident
-from typing import Any, Self
+from typing import Any
 
 from asgiref.local import _CVar
-from asgiref.sync import AsyncToSync, SyncToAsync, ThreadSensitiveContext
-from django.db import close_old_connections, reset_queries
+from asgiref.sync import AsyncToSync, SyncToAsync
+from django.db import close_old_connections, connections, reset_queries
+
+from .own import replace
 
 #: The threads that wait for a request. More are made when needed, and not kept.
 _workers: deque[ThreadPoolExecutor] = deque(maxlen=min(32, (os.cpu_count() or 1) + 4))
 
+# a process that is forked has none of the threads of its parent, only the objects around them
+os.register_at_fork(after_in_child=_workers.clear)
 
-def _clean() -> None:
+
+def _begin() -> None:
+    """In a thread that waited: what Django does when a request starts. A connection may have become too old."""
     reset_queries()
     close_old_connections()
 
 
-class RequestThread(Executor):
-    """The thread of a request: one of those that wait, once some code asks for it. Others have it before and after."""
+def _tidy() -> bool:
+    """
+    In the thread: what Django does with the connections when a request ends, and whether nothing is left.
 
-    worker: ThreadPoolExecutor | None = None
-    last: Future[Any]
-    jobs = 0
-    #: the number of the job that left nothing to clean
-    cleaned = 0
+    A transaction is left as it is: only the code that opened it knows how it ends.
+    """
+    if any(connection.in_atomic_block for connection in connections.all(initialized_only=True)):
+        return False
+    close_old_connections()
+    return True
+
+
+class RequestThread(Executor):
+    """
+    The thread of a request, for asgiref: a real one is only taken when some code asks for it.
+
+    Each job makes the thread not clean, and `_tidy` alone, run in the thread, makes it clean again.
+    """
+
+    def __init__(self) -> None:
+        self.worker: ThreadPoolExecutor | None = None
+        self.last: Future[Any] | None = None
+        self.is_clean = self._was_clean = self._is_new = True
 
     def submit(self, function: Any, /, *args: Any, **kwargs: Any) -> Future[Any]:
         if self.worker is None:
             self.worker = _workers.pop() if _workers else ThreadPoolExecutor(1, "unchained")
-            self.worker.submit(_clean)  # the request before may have left a connection, too old by now
-        self.jobs += 1
-        self.last = self.worker.submit(function, *args, **kwargs)
+        self.last = self.worker.submit(self._run, partial(function, *args, **kwargs))
         return self.last
 
-    def is_clean(self) -> bool:
-        """Whether it has no connection to clean, for instance because it has run nothing."""
-        return self.cleaned == self.jobs
+    def _run(self, job: partial[Any]) -> Any:
+        if self._is_new:
+            self._is_new = False
+            _begin()
+        self._was_clean, self.is_clean = self.is_clean, False
+        return job()
 
-    async def release(self, worker: ThreadPoolExecutor) -> None:
-        """For the next request, once it has done all its work: that of a cancelled one may still be going on."""
-        if not self.last.done():
-            await asyncio.wrap_future(worker.submit(lambda: None))
-        if len(_workers) == _workers.maxlen:
-            worker.shutdown(wait=False)
+    def tidy(self) -> None:
+        """
+        From a job, as its last step: does at once what the end of the request would, which saves a trip.
+
+        Not when another job came before: what it left, a transaction or a temporary table, may be for a next one.
+        """
+        if self._was_clean:
+            self.is_clean = _tidy()
+
+    @property
+    def is_done(self) -> bool:
+        """Whether it has nothing left of the request, for instance because it was never used."""
+        return self.is_clean and (self.last is None or self.last.done())
+
+    def release(self) -> None:
+        """Give a thread that `is_done` to the next requests."""
+        if self.worker and len(_workers) < (_workers.maxlen or 0):
+            _workers.append(self.worker)
+            self.worker = None
         else:
-            _workers.append(worker)
+            self.shutdown()
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """The end of the request, for asgiref. The thread looks at itself once all the rest is done."""
+        worker, self.worker = self.worker, None
+        if worker:
+            worker.submit(_leave, worker)
 
     @property
     def _threads(self) -> Any:
@@ -61,41 +120,58 @@ class RequestThread(Executor):
         return getattr(self.worker, "_threads", ())
 
 
-class Context(ThreadSensitiveContext):
+def _leave(worker: ThreadPoolExecutor) -> None:
+    """In the thread: waits for another request, or ends."""
+    is_kept = False
+    try:
+        is_kept = _tidy() and len(_workers) < (_workers.maxlen or 0)
+        if not is_kept:
+            connections.close_all()
+    finally:
+        if is_kept:
+            _workers.append(worker)
+        else:
+            worker.shutdown(wait=False)
+
+
+def lend_thread() -> RequestThread | None:
     """
-    Where the sync code of a request runs. Its thread is put where asgiref would put the one it makes.
+    Let the sync code of this request use a thread that is kept, unless its context has one already.
 
-    `ThreadSensitiveContext(executor=...)` is for that too, but then a task that outlives the request gets an error
-    in place of a thread, and a request below `async_to_sync` leaves the thread of its caller.
+    To be released once it `is_done`. Otherwise asgiref ends it, when it closes the context of the request.
     """
+    context = SyncToAsync.thread_sensitive_context.get(None)
+    executors = SyncToAsync.context_to_thread_executor
+    if context is None or context in executors:
+        return None
+    executors[context] = thread = RequestThread()
+    return thread
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.thread = RequestThread()
 
-    async def __aenter__(self) -> Self:
-        asgiref: Any = super()
-        await asgiref.__aenter__()
-        if self.token:  # else this request is part of another
-            SyncToAsync.context_to_thread_executor[self] = self.thread
-        return self
-
-    async def __aexit__(self, exc: object, value: object, tb: object) -> None:
-        SyncToAsync.context_to_thread_executor.pop(self, None)  # asgiref would end the thread
-        asgiref: Any = super()
-        await asgiref.__aexit__(exc, value, tb)
-        if self.thread.worker:
-            await self.thread.release(self.thread.worker)
+def take_back(thread: RequestThread) -> None:
+    """At the end of the request. When something is left, it is for asgiref, which waits for it."""
+    if thread.is_done:
+        SyncToAsync.context_to_thread_executor.pop(SyncToAsync.thread_sensitive_context.get(), None)
+        thread.release()
 
 
 def request_thread() -> RequestThread | None:
-    """That of the request, unless its sync code runs elsewhere."""
+    """The thread that `sync_to_async` would use here, when it is one of ours. Found as asgiref does."""
+    if getattr(AsyncToSync.executors, "current", None):
+        return None
     context = SyncToAsync.thread_sensitive_context.get(None)
-    return context.thread if type(context) is Context and not getattr(AsyncToSync.executors, "current", None) else None
+    executor = SyncToAsync.context_to_thread_executor.get(context) if context else None
+    return executor if isinstance(executor, RequestThread) else None
 
 
 def _value(self: Any, name: str) -> Any:
-    """Most names that are looked for are missing: the error has no text made of the object, nor another behind it."""
+    """
+    `_CVar.__getattr__`, where asgiref (3.14) keeps the values of a `Local`.
+
+    Most names that are looked for are missing, several times per request. asgiref then catches a `KeyError` and writes
+    an error with the text of the object, which no one reads. Here, the error has a fixed text. Nothing else changes:
+    the values of another thread are ignored in the same way.
+    """
     storage = self._data.get(None)
     if storage is None or storage.thread_id != get_ident() or name not in storage.data:
         raise AttributeError(f"'Local' object has no attribute {name!r}")
@@ -103,5 +179,4 @@ def _value(self: Any, name: str) -> Any:
 
 
 def apply() -> None:
-    local: Any = _CVar
-    local.__getattr__ = _value
+    replace(_CVar, "__getattr__", _value, "asgiref")
