@@ -255,6 +255,82 @@ def _is_plain(schema: Any) -> bool:
     return schema["type"] in _PLAIN | {"default", "nullable", "list", "dict"} and all(map(_is_plain, inside))
 
 
+class _Values:
+    """
+    A schema for what is not an object of Django: dictionaries, and objects of the schema itself.
+
+    ninja's code calls methods, reads files and managers. None of these pass for a plain value, so they are refused
+    here and left to it, as are objects of any other class. A list has to be one: an iterator is read only once.
+    """
+
+    def __init__(self, definitions: Any) -> None:
+        self.definitions = {one["ref"]: one for one in definitions}
+        self.open: list[str] = []
+
+    def of(self, node: Any) -> Any:
+        if written := node.get("serialization"):  # it gets the same value
+            return {
+                **self.of({key: one for key, one in node.items() if key != "serialization"}),
+                "serialization": written,
+            }
+        kind = node["type"]
+        if kind == "definition-ref":
+            if node["schema_ref"] in self.open:
+                raise _Left
+            self.open.append(node["schema_ref"])
+            try:
+                return self.of(self.definitions[node["schema_ref"]])
+            finally:
+                self.open.pop()
+        if kind in ("nullable", "default", "function-after"):
+            return {**node, "schema": self.of(node["schema"])}
+        if kind == "list" and "items_schema" in node:
+            return {**node, "items_schema": self.of(node["items_schema"]), "strict": True}
+        if is_ninja(node):
+            return self.schema(node["function"]["function"].__self__, node["schema"])
+        if kind != "any" and _is_plain(node):
+            return {**node, "strict": True} if kind == "list" else node
+        raise _Left
+
+    def schema(self, schema: Any, core: Any) -> Any:
+        if (
+            not is_simple(schema)
+            or {*schema.__pydantic_decorators__.model_validators} != {"_run_root_validator"}
+            or core["type"] != "model"
+            or core["schema"]["type"] != "model-fields"
+            or core.get("custom_init")
+        ):
+            raise _Left
+        fields = {}
+        for name, field in core["schema"]["fields"].items():
+            alias = field.get("validation_alias", name)
+            # of an object, ninja would read that attribute, or follow the path
+            if alias != name and ("." in alias or alias in core["schema"]["fields"] or hasattr(schema, alias)):
+                raise _Left
+            fields[name] = {**field, "schema": self.of(field["schema"])}
+        # what is used twice is written twice
+        kept = {name: value for name, value in core.items() if name != "ref"}
+        config = {**core.get("config", {}), "from_attributes": False}
+        inside = {**core["schema"], "fields": fields, "from_attributes": False}
+        return {**kept, "config": config, "schema": inside, "revalidate_instances": "always"}
+
+
+@cache
+def of_values(response_model: Any) -> Writer | None:
+    """For what holds no object of Django, when a schema is declared for it."""
+    core = response_model.__pydantic_core_schema__
+    definitions = core["definitions"] if core["type"] == "definitions" else []
+    core = core["schema"] if definitions else core
+    if not is_ninja(core) or response_model.model_fields["response"].metadata:
+        return None
+    core = core["schema"]
+    try:
+        inside = _Values(definitions).of(core["schema"]["fields"]["response"]["schema"])
+    except _Left:
+        return None
+    return _writer(inside, None, core.get("config"))
+
+
 @cache
 def of_data(response_model: Any) -> Writer | None:
     """For a response declared without a schema: `dict`, `list[int]`, `str`..."""

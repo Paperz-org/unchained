@@ -3,23 +3,29 @@
 import asyncio
 import datetime
 from collections.abc import Callable, Iterator
+from functools import wraps
 from typing import Any
 from uuid import UUID
 
 import msgspec
 import pytest
+from asgiref.sync import async_to_sync
 from django.db import connection, models
 from django.db.models import F, QuerySet
 from django.db.models.signals import post_init
 from django.test.utils import CaptureQueriesContext, isolate_apps
+from ninja.pagination import LimitOffsetPagination
 from pydantic import Field, field_validator
 
 from tests.shelf.models import Author, Book, Scan, Tag
-from unchained import API, Schema, Status, paginate
-from unchained._answers import views
+from unchained import API, Schema, Status, _patches, paginate
+from unchained._answers import plans, views
 from unchained.testing import TestAsyncClient, TestClient
 
 pytestmark = [pytest.mark.django_db, pytest.mark.filterwarnings("error:Pydantic serializer warnings")]
+
+
+_patches.apply(_patches.PAGINATION)
 
 
 class Title(Schema):
@@ -313,7 +319,120 @@ def test_other_ways_to_answer(books: list[Book], used: list[bool]) -> None:
     assert len(client.get("/status").json()) == 4
     assert client.get("/any").json() == {"count": 4}
     assert client.get("/pages?limit=2").json()["count"] == 4
-    assert used == [True, False]
+    assert used == [True, False, True]
+
+
+class Named(Schema):
+    name: str
+
+
+class Full(Schema):
+    title: str
+    author: Named
+    tags: list[Named]
+
+
+class Own(LimitOffsetPagination):
+    """It looks at the objects."""
+
+    def paginate_queryset(self, *asked: Any, **params: Any) -> Any:
+        page = super().paginate_queryset(*asked, **params)
+        return {**page, "items": [book for book in page["items"] if book.title != "Book 0"]}
+
+
+class First(LimitOffsetPagination):
+    class Output(Schema):
+        items: list[Any]
+        first: str
+
+        @staticmethod
+        def resolve_first(page: Any) -> str:
+            return str(page["items"][0].title)
+
+
+def louder(view: Any) -> Any:
+    """A decorator that is given the page."""
+
+    @wraps(view)
+    def ours(*args: Any, **params: Any) -> Any:
+        page = view(*args, **params)
+        for book in page["items"]:
+            book.title = book.title.upper()
+        return page
+
+    return ours
+
+
+def paged(monkeypatch: pytest.MonkeyPatch, make: Any, kind: Any, query: str, is_async: bool) -> tuple[Any, bool]:
+    """The page, once it is what objects give with as many queries, and whether rows were read."""
+    from unchained._patches.ninja import pagination
+
+    read: list[Any] = []
+    found = []
+
+    def counted(*args: Any) -> Any:
+        read.append(args)
+        return plans.read(*args)
+
+    for has_rows in (True, False):
+        api = API()
+        api.get("/", response=list[kind])(make())
+        with monkeypatch.context() as patched, CaptureQueriesContext(connection) as sent:
+            patched.setattr(pagination, "read", counted)
+            if not has_rows:
+                patched.setattr(views, "plan", lambda *_: None)
+            client = TestAsyncClient(api) if is_async else TestClient(api)
+            answer: Any = async_to_sync(client.get)(f"/?{query}") if is_async else client.get(f"/?{query}")
+        found.append((answer.status_code, answer.json(), len(sent)))
+    assert found[0] == found[1]
+    return found[0][1], bool(read)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("kind", [Title, Full, TitleStruct])
+@pytest.mark.parametrize("query", ["", "limit=2", "limit=2&offset=3", "offset=9"])
+def test_pages(monkeypatch: pytest.MonkeyPatch, books: list[Book], kind: Any, query: str, is_async: bool) -> None:
+    books[0].tags.add(Tag.objects.create(name="a"))
+    kept = Book.objects.order_by("title")
+
+    def made() -> Any:
+        def view() -> Any:
+            return kept
+
+        async def aview() -> Any:
+            return kept
+
+        return paginate(aview if is_async else view)
+
+    page, has_rows = paged(monkeypatch, made, kind, query, is_async)
+    assert page["count"] == 4
+    assert has_rows
+    assert vars(kept)["_result_cache"] is None
+    assert views.PAGE not in vars(kept)
+
+
+@pytest.mark.parametrize("how", [paginate(Own), paginate(First), lambda view: louder(paginate(view))])
+def test_a_page_that_someone_looks_at_has_objects(monkeypatch: pytest.MonkeyPatch, books: list[Book], how: Any) -> None:
+    def view() -> Any:
+        return Book.objects.order_by("title")
+
+    page, has_rows = paged(monkeypatch, lambda: how(view), Title, "limit=2", False)
+    assert not has_rows
+    assert page["items"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_view_on_two_routes(books: list[Book], order: int) -> None:
+    def view() -> Any:
+        return Book.objects.order_by("title")
+
+    api, known = API(), paginate(view)
+    for path, one in (("/seen", louder(known)), ("/not", known))[::order]:
+        api.get(path, response=list[Title])(one)
+    client = TestClient(api)
+    assert client.get("/seen").json()["items"][0]["title"] == "BOOK 0"
+    assert client.get("/not").json()["items"][0]["title"] == "Book 0"
 
 
 @pytest.mark.django_db(transaction=True)

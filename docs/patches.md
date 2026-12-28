@@ -24,7 +24,10 @@ The answers are the same with and without these:
 | asgiref | A name that a `Local` does not have | Most that are looked for are missing, and each writes an error that no one reads |
 | django-ninja | What a request sends | It goes through Python code that is there for the objects of Django, and where each parameter goes is worked out again |
 | django-ninja | Answers | Objects are made, wrapped, then read one by one, when their columns are all that is needed. JSON is written value by value in Python as soon as there is a date |
-| django-ninja | Pages | The rows are counted, even when the page tells how many there are |
+| django-ninja | Answers and streams made of dictionaries or schemas | Each one is wrapped as an object of Django would be, before it is checked |
+| django-ninja | Pages | The rows are counted, even when the page tells how many there are, and objects are made of them |
+| django-ninja | Sync `auth=[...]` of async views | Each one goes to a thread by itself, even when the next one does too |
+| uvicorn | The access log | Each line copies its record twice, for words that are the same for most requests |
 
 Two of them also change when things happen. A sync stream is sent as it is read, so its headers and first parts are
 gone when an error comes later: Django would have sent nothing but the headers. And passwords are hashed in a thread.

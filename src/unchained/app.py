@@ -1,6 +1,7 @@
 """A whole Django site in one file."""
 
 import inspect
+import sys
 from functools import partial, wraps
 from typing import Any, Generic
 
@@ -8,8 +9,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.handlers.asgi import ASGIHandler
 from django.http import HttpRequest
 
-from . import context
-from ._patches import ARE_ON
+from . import _patches, context
 from ._patches.nanodjango import Django
 from ._settings import read_again
 from .admin import UnchainedAdmin
@@ -101,6 +101,8 @@ class Unchained(API, Django, Generic[StateT, SettingsT]):
     def _pre_xsgi(self, is_prod: bool = True) -> None:
         self._check_secret(is_prod)
         super()._pre_xsgi(is_prod)
+        if "uvicorn.logging" in sys.modules:
+            _patches.apply(_patches.SERVER)
 
     def _check_secret(self, is_prod: bool) -> None:
         if is_prod and self.settings.django.SECRET_KEY == "not-a-secret":  # nanodjango's default
@@ -112,7 +114,7 @@ class Unchained(API, Django, Generic[StateT, SettingsT]):
         if self._application is None:
             self._pre_xsgi(is_prod)
             handler: ASGIHandler
-            if ARE_ON:
+            if _patches.ARE_ON:
                 from ._patches.django.handler import Handler  # needs Django to be set up
 
                 handler = Handler()

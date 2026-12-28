@@ -280,7 +280,7 @@ def _acall(call: Call, arguments: dict[str, Any]) -> Awaitable[Any]:
 def _read(result: Any, declared: answers.Declared, is_paginated: bool) -> Any:
     result = answers.completed(result, declared)
     if is_paginated:  # only a page is read
-        return result
+        return answers.paged(result, declared)
     # one object alone asks as often either way
     if (wanted := answers.lacking(result, declared)) and len(wanted[0]) > 1:
         prefetch_related_objects(*wanted)
@@ -304,6 +304,9 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
     if hasattr(view, "_injected"):
         known: dict[Any, Any] = vars(view)["_declared"]
         known.update(declared or {})
+        if getattr(view, "__globals__", {}).get("__name__") != "ninja.pagination":
+            known[answers.PAGE] = None  # a decorator of the user sees the page, on this route at least
+        known.setdefault(answers.PAGE, known.get(None))
         return view
     declared = {} if declared is None else declared
 
@@ -355,7 +358,7 @@ def injectable(view: Call, is_paginated: bool = False, declared: answers.Declare
             result = await _acall(view, arguments)
             result = answers.completed(result, declared)
             if is_paginated:  # only a page is read
-                return result
+                return answers.paged(result, declared)
             if wanted := answers.lacking(result, declared):
                 await run_sync(prefetch_related_objects, *wanted)
             if plan := answers.plan(result, declared):

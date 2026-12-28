@@ -38,6 +38,7 @@ NANODJANGO = """
 
 LOADED = """
 import sys
+import uvicorn.logging
 import main
 main.app._pre_xsgi()
 if "unchained" in sys.modules and main.app._application is None and sys.modules["unchained"]._patches.ARE_ON:
@@ -112,13 +113,13 @@ def test_the_list_is_complete(tmp_path: Path) -> None:
     with ThreadPoolExecutor() as pool:
         apps = [("without", NANODJANGO, "1"), ("off", UNCHAINED, "0"), ("on", UNCHAINED, "1")]
         without, off, on = pool.map(lambda one: changed(tmp_path / one[0], *one[1:]), apps)
-    optional, needed = listed(*_patches.OPTIONAL, _patches.PAGINATION), listed(*_patches.NEEDED)
+    optional, needed = listed(*_patches.OPTIONAL, _patches.PAGINATION, _patches.SERVER), listed(*_patches.NEEDED)
     assert sorted((on - off) ^ optional) == []
     assert (off - without) ^ needed == UNSEEN
 
 
 @pytest.mark.parametrize(
-    "patch", [*_patches.OPTIONAL, _patches.PAGINATION, *_patches.NEEDED], ids=lambda one: one.module
+    "patch", [*_patches.OPTIONAL, _patches.PAGINATION, _patches.SERVER, *_patches.NEEDED], ids=lambda one: one.module
 )
 def test_each_says_why(patch: Any) -> None:
     assert patch.replaces and patch.why.endswith(".")

@@ -24,6 +24,8 @@ class Answer(NamedTuple):
 
 #: By status, and the one for a view that gives none under None
 Declared = dict[Any, Answer]
+#: Among them, for a page that no code of the user gets
+PAGE = "_unchained_page"
 
 
 def _one(response: Any) -> Answer | None:
@@ -77,6 +79,21 @@ def plan(result: Any, kinds: Declared) -> Any:
     model: Any = value.model
     found = of_struct(one.item, model) or of_schema(one.item, model)
     return found if found and can_read(value, found) else None
+
+
+def paged(result: Any, kinds: Declared) -> Any:
+    """The query of a page, with what to read of it when no one but ninja sees the page."""
+    if not kinds.get(PAGE) or not (found := plan(result, kinds)):
+        return result
+    value = (result.value if isinstance(result, Status) else result)._chain()  # the view may keep its own
+    vars(value)[PAGE] = found
+    return Status(result.status_code, value) if isinstance(result, Status) else value
+
+
+class Page(dict[str, Any]):
+    """A page that has dictionaries in place of the objects of `model`. ninja makes a new list of them."""
+
+    model: Any
 
 
 def rows(result: Any, found: Any) -> Any:

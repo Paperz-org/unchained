@@ -113,9 +113,14 @@ OPTIONAL = (
     ),
     Patch(
         "ninja.output",
-        ("ninja.operation.Operation._result_to_response",),
+        ("ninja.operation.Operation._result_to_response", "ninja.operation.Operation._validate_stream_item"),
         "Objects are made, wrapped, then read one by one, when their columns are all that is needed. JSON is written"
         " value by value in Python as soon as there is a date.",
+    ),
+    Patch(
+        "ninja.auth",
+        ("ninja.operation.AsyncOperation._run_authentication",),
+        "Each sync check of who asks goes to the thread by itself, even when the next one does too.",
     ),
 )
 
@@ -128,6 +133,13 @@ PAGINATION = Patch(
         for name in ("paginate_queryset", "apaginate_queryset")
     ),
     "The rows are counted for each page, even when the page tells how many there are.",
+)
+
+#: Applied before the first request: nothing else needs uvicorn.
+SERVER = Patch(
+    "uvicorn",
+    ("uvicorn.logging.AccessFormatter.formatMessage",),
+    "The record of each line in the access log is copied twice, for words that are the same for most requests.",
 )
 
 NEEDED = (

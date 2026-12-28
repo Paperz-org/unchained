@@ -280,9 +280,9 @@ def test_the_same_as_ninja(books: list[Book], by_ninja: list[Any], schema: Any, 
 
 def test_what_is_left_to_ninja(books: list[Book], by_ninja: list[Any]) -> None:
     for response, view, left in (
-        (list[Native], lambda: books[:0], 2),
+        (list[Native], lambda: books[:0], 1),
         (list[Native], lambda: [books[0], {"title": "a", "in_print": True}], 2),
-        (list[Native], lambda: Book.objects.values("title", "in_print"), 2),
+        (list[Native], lambda: Book.objects.values("title", "in_print"), 1),
         (Native | None, lambda: None, 2),
         (Native | None, lambda: books[0], 2),
         (Annotated[list[Native], Field(max_length=9)], lambda: books, 2),

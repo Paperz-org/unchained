@@ -18,13 +18,17 @@ from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder, Status
 
 from ..._answers.plans import Rows, dictionaries
-from ..._answers.schemas import Writer, of_data, of_objects, of_page
+from ..._answers.schemas import Writer, of_data, of_objects, of_page, of_values
 from ..._answers.values import written
+from ..._answers.views import Page
 from ..._structs import write
 from ..._writing import ordinary
 from ...routing import Encoder
 
 _ninja: Any = Operation._result_to_response
+_ninja_item: Any = Operation._validate_stream_item
+#: as ninja writes the items of a stream, which makes an encoder for each
+_item_encoder = NinjaJSONEncoder()
 #: What tells the encoders that write as Django does
 _USUAL = (Encoder.default, NinjaJSONEncoder.default)
 
@@ -76,6 +80,10 @@ def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
 
 def _page(result: dict[Any, Any], model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
     """The same for a dictionary that holds lists of objects."""
+    if type(result) is Page:
+        (attribute,) = (key for key, value in result.items() if type(value) is list)
+        found = of_page(model, ((attribute, result.model),), makes_objects)
+        return (result, found[0]) if found else None
     lists = {key: [*value] for key, value in result.items() if isinstance(value, list | QuerySet) and value}
     held = {key: kinds.pop() for key, value in lists.items() if len(kinds := {*map(type, value)}) == 1}
     held = {key: kind for key, kind in held.items() if issubclass(kind, Model)}
@@ -93,19 +101,45 @@ def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | 
         return (result, writer) if writer else None
     if type(result) in (dict, list, str, int, float, bool) and (writer := of_data(model)):
         return result, writer
-    if type(result) is dict:
-        return _page(result, model, makes_objects)
+    if type(result) in (dict, Page) and (page := _page(result, model, makes_objects)):
+        return page
     if isinstance(result, Model):
         kinds, many = {type(result)}, False
     elif isinstance(result, list | QuerySet):
         result, many = result if type(result) is list else [*result], True
         kinds = {*map(type, result)}
     else:
+        kinds, many = {type(result)}, False
+    if not any(issubclass(kind, Model) for kind in kinds):
+        writer = of_values(model) if type(result) in (dict, list, Page) else None
+        return (result, writer) if writer else None
+    if len(kinds) != 1:
         return None
-    if len(kinds) != 1 or not issubclass(kind := kinds.pop(), Model):
-        return None
+    kind = kinds.pop()
     writer = of_objects(model, kind, many, makes_objects)
     return (result, writer) if writer else None
+
+
+def _item(self: Any, item: Any, request: Any) -> str:
+    """The JSON of an item in a stream."""
+    model = self.stream_item_model
+    if found := _read(item, model, self.exclude_defaults):
+        value, writer = found
+        context = {"request": request, "response_status": 200}
+        try:
+            if writer.plan:
+                value = dictionaries(value, writer.plan)
+            valid = writer.validate(value, context=context)
+            data = writer.serializer.to_python(valid, **_options(self, context))
+        except (AttributeError, ValueError):
+            return str(_ninja_item(self, item, request))
+        return _item_encoder.encode(data)
+    return str(_ninja_item(self, item, request))
+
+
+def _options(operation: Any, context: dict[str, Any]) -> dict[str, Any]:
+    names = ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none")
+    return {**{name: getattr(operation, name) for name in names}, "context": context}
 
 
 def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpResponse) -> Any:
@@ -122,13 +156,7 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
         return _ninja(self, request, result, temporal_response)
     value, writer = found
     context = {"request": request, "response_status": status}
-    options = {
-        "by_alias": self.by_alias,
-        "exclude_unset": self.exclude_unset,
-        "exclude_defaults": self.exclude_defaults,
-        "exclude_none": self.exclude_none,
-        "context": context,
-    }
+    options = _options(self, context)
     data: Any = None
     try:
         if writer.plan:
@@ -150,3 +178,4 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
 def apply() -> None:
     operation: Any = Operation
     operation._result_to_response = _answer
+    operation._validate_stream_item = _item
