@@ -118,6 +118,25 @@ def test_a_count_of_ones_own() -> None:
     assert found["count"] == 1000
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("base", [LimitOffsetPagination, PageNumberPagination])
+def test_a_method_of_ones_own_gets_what_ninja_gives(base: Any, is_async: bool) -> None:
+    """It may change the rows, which are not read before it does."""
+
+    class Fewer(base):  # type: ignore[misc]
+        def paginate_queryset(self, *asked: Any, **params: Any) -> Any:
+            page = super().paginate_queryset(*asked, **params)
+            assert page["items"]._result_cache is None
+            return {**page, "items": page["items"].only("name")}
+
+        async def apaginate_queryset(self, *asked: Any, **params: Any) -> Any:
+            page = await super().apaginate_queryset(*asked, **params)
+            return {**page, "items": page["items"][:1]}
+
+    found, sent = asked(Fewer(), ordered(), {}, True, is_async)
+    assert (len(found["items"]), found["count"], len(sent)) == (1 if is_async else 5, 5, 2)
+
+
 def test_it_is_done_once() -> None:
     before = LimitOffsetPagination.paginate_queryset
     _patches.apply(_patches.PAGINATION)

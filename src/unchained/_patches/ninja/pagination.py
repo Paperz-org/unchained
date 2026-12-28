@@ -1,7 +1,19 @@
 """
-A page is read as any other list, from rows when they have all that its answer needs.
+A page is read as any other list, and counts only when it has to. Replaces `paginate_queryset` and
+`apaginate_queryset` of `LimitOffsetPagination` and `PageNumberPagination` of ninja (1.8).
 
-And it tells how many objects there are when it is not full: it is then the last, and nothing is counted.
+What ninja does: it makes the objects of the page, then asks the database how many there are in all.
+
+Why it is a problem: the count reads the whole table, or all that the filters keep, for each page. It often takes
+longer than the page itself. And the objects are made only to be read once.
+
+How ours works: ninja's own method makes the page, with a count that does nothing. The page is then read from rows
+when they have all that the answer needs. A page that is not full is the last one: its place and its length tell how
+many objects there are. Any other page is counted, after it is read.
+
+What it changes: the page is read before the count, not after. A row added in between is in one and not in the other,
+as with ninja the other way round. A class with a method, a count or a queryset of its own keeps ninja's way, also
+when its method calls the one of its parent.
 """
 
 from copy import copy
@@ -16,7 +28,7 @@ from ...asyncdb import run_sync
 
 
 def _is_usual(pagination: Any, base: Any, rows: Any) -> bool:
-    """Whether the count is that of the rows: a class can have its own way."""
+    """Whether the count is that of the rows: a class can have its own way to count."""
     kind, query = type(pagination), type(rows)
     return (
         isinstance(rows, QuerySet)
@@ -50,17 +62,25 @@ def _filled(found: Any, by: Any, rows: Any) -> Any:
 
 
 def _patched(kind: Any, base: Any) -> None:
+    """
+    Replaces `paginate_queryset` and `apaginate_queryset` of a class of ninja (1.8).
+
+    ninja's methods still make the page. They only count nothing, and the rows are read before the count is asked.
+    """
     paginate, apaginate = kind.paginate_queryset, kind.apaginate_queryset
 
-    def plan(by: Any, queryset: Any) -> Any:
-        """What to read, unless a class of the user may look at the objects."""
+    def is_ours(by: Any, queryset: Any) -> bool:
+        """Whether nothing of the user comes after this method: it could count on ninja's objects and order."""
         its = type(by)
-        is_ours = its.paginate_queryset is ours and its.apaginate_queryset is aours and its.Output is kind.Output
-        return vars(queryset).get(views.PAGE) if is_ours else None
+        return its.paginate_queryset is ours and its.apaginate_queryset is aours and _is_usual(by, base, queryset)
+
+    def plan(by: Any, queryset: Any) -> Any:
+        """What to read from rows; an `Output` of the user may look at the objects."""
+        return vars(queryset).get(views.PAGE) if type(by).Output is kind.Output else None
 
     @wraps(paginate)
     def ours(self: Any, queryset: Any, *asked: Any, **params: Any) -> Any:
-        if not _is_usual(self, base, queryset):
+        if not is_ours(self, queryset):
             return paginate(self, queryset, *asked, **params)
         found, page = _page(paginate, self, queryset, *asked, **params)
         if isinstance(page, QuerySet) and (wanted := plan(self, queryset)):
@@ -71,7 +91,7 @@ def _patched(kind: Any, base: Any) -> None:
 
     @wraps(apaginate)
     async def aours(self: Any, queryset: Any, *asked: Any, **params: Any) -> Any:
-        if not _is_usual(self, base, queryset):
+        if not is_ours(self, queryset):
             return await apaginate(self, queryset, *asked, **params)
         found, page = _page(paginate, self, queryset, *asked, **params)
         count = None
