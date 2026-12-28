@@ -10,6 +10,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+from django.contrib.auth import BACKEND_SESSION_KEY, HASH_SESSION_KEY, SESSION_KEY
 from django.contrib.messages.storage import default_storage
 from django.core.handlers.asgi import ASGIRequest
 from django.utils.functional import SimpleLazyObject
@@ -44,16 +45,52 @@ class _Later:
         return made
 
 
-def _user(request: Any) -> Any:
+def _share(request: Any, name: str, other: str) -> None:
+    """
+    `request.user` and `await request.auser()` fetch the same user: the second takes the one of the first.
+
+    Unless another one logged in since, or out: what the session says of the user has changed.
+    """
+    known = vars(request)
+    user, session, said = known.get("_found_user", (None, None, None))
+    is_there = user is not None and known.get(other) is user and request.session is session
+    if name not in known and is_there and _said(session) == said:
+        known[name] = user
+
+
+def _found(request: Any, user: Any) -> Any:
+    vars(request)["_found_user"] = user, request.session, _said(request.session)
+    return user
+
+
+def _said(session: Any) -> list[Any]:
+    return [session.get(key) for key in (SESSION_KEY, BACKEND_SESSION_KEY, HASH_SESSION_KEY)]
+
+
+def _get_user(request: Any) -> Any:
     from django.contrib.auth.middleware import get_user  # needs the apps
 
-    return _Once(partial(get_user, request))
+    _share(request, "_cached_user", "_acached_user")
+    if "_cached_user" in vars(request):
+        return get_user(request)
+    return _found(request, get_user(request))
+
+
+async def _aget_user(request: Any) -> Any:
+    from django.contrib.auth.middleware import auser
+
+    _share(request, "_acached_user", "_cached_user")
+    if "_acached_user" in vars(request):
+        return await auser(request)
+    return _found(request, await auser(request))
+
+
+def _user(request: Any) -> Any:
+    return _Once(partial(_get_user, request))
 
 
 def _auser(request: Any) -> Any:
-    from django.contrib.auth.middleware import auser
-
-    return partial(auser, request)
+    return partial(_aget_user, request)
 
 
 class Request(ASGIRequest):
@@ -80,3 +117,10 @@ def gives(request: Any, *names: str) -> bool:
 
 def was_read(request: Any, name: str) -> bool:
     return name in vars(request) or name not in vars(request).get("_later", ())
+
+
+def has_django_user(request: Any) -> bool:
+    """Whether `request.user` is the one that Django's middleware gives, and no one else's."""
+    if not isinstance(request, Request):
+        return False
+    return isinstance(vars(request).get("user"), _Once) or not was_read(request, "user")

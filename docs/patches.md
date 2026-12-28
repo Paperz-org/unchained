@@ -27,6 +27,7 @@ The answers are the same with and without these:
 | django-ninja | Answers and streams made of dictionaries or schemas | Each one is wrapped as an object of Django would be, before it is checked |
 | django-ninja | Pages | The rows are counted, even when the page tells how many there are, and objects are made of them |
 | django-ninja | Sync `auth=[...]` of async views | Each one goes to a thread by itself, even when the next one does too |
+| django-ninja | `django_auth`, also for staff and superusers, in async views | The user is fetched in a thread, with another connection. It uses the [async driver](database.md) instead, unless a login backend or a session of your own may wait for something else |
 | uvicorn | The access log | Each line copies its record twice, for words that are the same for most requests |
 
 Two of them also change when things happen. A sync stream is sent as it is read, so its headers and first parts are
@@ -34,7 +35,8 @@ gone when an error comes later: Django would have sent nothing but the headers. 
 
 `Unchained` also has its own request handler, a class that inherits from Django's. It goes to a thread only for
 what can block, and keeps its threads for the next requests. Its requests do not hold themselves, so they leave the
-memory as soon as they are answered. Django's own handler is left as it is.
+memory as soon as they are answered, and `request.user` and `await request.auser()` fetch the user once for both.
+Django's own handler is left as it is.
 
 To know whether a bug comes from one of these, leave them all out:
 

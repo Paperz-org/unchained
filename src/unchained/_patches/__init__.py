@@ -120,7 +120,8 @@ OPTIONAL = (
     Patch(
         "ninja.auth",
         ("ninja.operation.AsyncOperation._run_authentication",),
-        "Each sync check of who asks goes to the thread by itself, even when the next one does too.",
+        "Each sync check of who asks goes to the thread by itself, even when the next one does too. The user of a"
+        " session is fetched there, with a connection of its own, while the ORM has an async driver.",
     ),
 )
 

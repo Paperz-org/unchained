@@ -11,6 +11,7 @@ from typing import Any
 from weakref import ref
 
 import pytest
+from django.contrib import auth
 from django.contrib.auth.middleware import AuthenticationMiddleware
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.messages.middleware import MessageMiddleware
@@ -131,3 +132,83 @@ def test_what_listens_leaves_at_once(turns: int) -> None:
         return known
 
     assert asyncio.run(answer())() is None
+
+
+class Session(dict[str, Any]):
+    """With someone in it."""
+
+    def __init__(self, who: str = "1") -> None:
+        super().__init__({auth.SESSION_KEY: who, auth.BACKEND_SESSION_KEY: "b", auth.HASH_SESSION_KEY: f"hash {who}"})
+
+
+@pytest.fixture
+def fetched(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Who was fetched from the database."""
+    found: list[Any] = []
+
+    def get_user(request: Any) -> Any:
+        found.append(SimpleNamespace(pk=request.session.get(auth.SESSION_KEY)))
+        return found[-1]
+
+    async def aget_user(request: Any) -> Any:
+        return get_user(request)
+
+    monkeypatch.setattr(auth, "get_user", get_user)
+    monkeypatch.setattr(auth, "aget_user", aget_user)
+    return found
+
+
+def with_user(kind: type[ASGIRequest], middleware: tuple[Any, ...]) -> Any:
+    request = request_of(kind, middleware)
+    request.session = Session()
+    return request
+
+
+def read(request: Any, how: str) -> Any:
+    return request.user.pk if how == "user" else asyncio.run(request.auser()).pk
+
+
+@pytest.mark.parametrize("order", [("user", "auser"), ("auser", "user"), ("auser", "user", "auser", "user")])
+def test_a_user_is_fetched_once(fetched: list[Any], order: tuple[str, ...]) -> None:
+    for kind, middleware, times in ((Request, OURS, 1), (ASGIRequest, DJANGO, 2)):
+        fetched.clear()
+        request = with_user(kind, middleware)
+        assert [read(request, how) for how in order] == ["1"] * len(order)
+        assert len(fetched) == times
+
+
+def another(request: Any) -> None:
+    request.session.update(Session("2"))
+
+
+def nobody(request: Any) -> None:
+    request.session.clear()
+
+
+def new_password(request: Any) -> None:
+    request.session[auth.HASH_SESSION_KEY] = "new"
+
+
+def another_session(request: Any) -> None:
+    request.session = Session("3")
+
+
+def forgotten(request: Any) -> None:  # as allauth does
+    for name in ("_cached_user", "_acached_user"):
+        vars(request).pop(name, None)
+
+
+@pytest.mark.parametrize("change", [another, nobody, new_password, another_session, forgotten])
+@pytest.mark.parametrize("order", [("user", "auser"), ("auser", "user")])
+def test_a_user_who_changed_is_fetched_again(
+    fetched: list[Any], change: Callable[[Any], None], order: tuple[str, str]
+) -> None:
+    said = []
+    for kind, middleware in ((Request, OURS), (ASGIRequest, DJANGO)):
+        fetched.clear()
+        request = with_user(kind, middleware)
+        first = read(request, order[0])
+        change(request)
+        said.append((first, read(request, order[1]), len(fetched)))
+    assert said[0] == said[1]
+    assert said[0][2] == 2
