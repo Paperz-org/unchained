@@ -31,14 +31,11 @@ OPTIONAL = (
     Patch(
         "django.http",
         (
-            "django.http.response.ResponseHeaders.__setitem__",
-            "django.http.response.ResponseHeaders.__contains__",
-            "django.http.response.ResponseHeaders.get",
+            "django.http.response.ResponseHeaders._convert_to_charset",
             "django.core.handlers.asgi.ASGIHandler.send_response",
             "django.core.handlers.asgi.ASGIRequest.__init__",
             "django.http.response._charset_from_content_type_re",
             "django.http.request.split_domain_port",
-            "django.http.request.QueryDict.appendlist",
         ),
         "The same headers, charsets and hosts are worked out again for each request.",
     ),
