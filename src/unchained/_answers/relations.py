@@ -3,32 +3,36 @@ An answer loads the relations that its schema reads.
 
 Without it, each object of a list asks the database for its author, then for its tags: a list of 20 makes 41
 queries. What the view asked for itself is kept as it is, and `LOAD_RELATIONS = False` leaves all of it to the view.
+
+Each relation is loaded by a query of its own, with `prefetch_related`: the query of the view does not change, so its
+rows and their order do not either. When the answer is read from rows, `plans` may turn it into a join that gives the
+same rows.
 """
 
 from collections.abc import Iterator
-from functools import cache
+from functools import reduce
 from typing import Any, get_args
 
 from django.conf import settings
 from django.db.models import Model
-from django.db.models.fields.related_descriptors import ManyToManyDescriptor, ReverseOneToOneDescriptor
-from django.db.models.manager import BaseManager
+from django.db.models.fields.related_descriptors import ManyToManyDescriptor
 from django.db.models.query import ModelIterable
 from pydantic import BaseModel
 
+from .._keeping import with_its_class
 from .._patches.django.prefetch import related
-from .plans import is_listed, is_usual, relation
+from .plans import ADDED, is_listed, is_usual, relation
 
 #: The relations read of a model, each with those read of what it leads to
 Tree = dict[str, Any]
 
 
-def _kinds(annotation: Any) -> Iterator[Any]:
+def kinds_in(annotation: Any) -> Iterator[Any]:
     """The schemas and structs in an annotation."""
     if isinstance(annotation, type) and (issubclass(annotation, BaseModel) or hasattr(annotation, "__struct_fields__")):
         yield annotation
     for inside in get_args(annotation):
-        yield from _kinds(inside)
+        yield from kinds_in(inside)
 
 
 def _fields(kind: Any) -> Iterator[tuple[str, Any]]:
@@ -53,50 +57,46 @@ def _add(tree: Tree, kind: Any, model: Any, above: tuple[Any, ...]) -> None:
                 break
             inside, target = inside.setdefault(name, {}), found[0]
         else:
-            for one in _kinds(annotation):
+            for one in kinds_in(annotation):
                 if one not in above:  # a tree of comments has no end: only the first level is loaded
                     _add(inside, one, target, (*above, one))
 
 
-@cache
-def _read(kind: Any, model: Any) -> Tree:
+@with_its_class
+def _read_by(kind: Any, model: Any) -> Tree:
     tree: Tree = {}
-    for one in _kinds(kind):
-        _add(tree, one, model, (one,))
+    _add(tree, kind, model, (kind,))
     return tree
 
 
-read: Any = _read  # its arguments are classes, which mypy finds not hashable
+def _merged(tree: Tree, other: Tree) -> Tree:
+    return {**tree, **{name: _merged(tree.get(name, {}), inside) for name, inside in other.items()}}
 
 
-@cache
-def _can_join(model: Any, name: str) -> bool:
-    """Whether a join gives what the attribute would: its manager may leave some objects out."""
-    descriptor: Any = vars(next(one for one in model.__mro__ if name in vars(one)))[name]
-    if type(descriptor) is ReverseOneToOneDescriptor and descriptor.related.field.related_query_name() != name:
-        return False
-    target: Any = relation(model, name)
-    return type(target[0]._base_manager).get_queryset is BaseManager.get_queryset
+def _read(kinds: tuple[Any, ...], model: Any) -> Tree:
+    """What these schemas and structs read of a model."""
+    trees = [_read_by(kind, model) for kind in kinds]
+    return trees[0] if len(trees) == 1 else reduce(_merged, trees, {})
 
 
-def _missing(
-    model: Any, tree: Tree, asked: set[str], joined: dict[str, Any] | None, path: str = ""
-) -> Iterator[tuple[str, bool]]:
-    """The relations to load, and whether with a join; `joined` has those there are, or None when there can be none."""
+def _missing(model: Any, tree: Tree, asked: set[str], path: str = "") -> Iterator[str]:
+    """The relations to load, among those of a tree."""
     for name, inside in tree.items():
         found: Any = relation(model, name)
         target, many = found
-        here = f"{path}{name}"
-        after = None
         if many and not is_listed(model, name):
             continue
-        if not many and joined is not None and here not in asked and (name in joined or _can_join(model, name)):
-            after = joined.get(name, {})
-            if name not in joined:
-                yield here, True
-        elif here not in asked:
-            yield here, False
-        yield from _missing(target, inside, asked, after, f"{here}__")
+        here = f"{path}{name}"
+        if here not in asked:
+            yield here
+        yield from _missing(target, inside, asked, f"{here}__")
+
+
+def _joins(related: Any, path: str = "") -> Iterator[str]:
+    """The paths of `select_related`."""
+    for name, inside in related.items():
+        yield f"{path}{name}"
+        yield from _joins(inside, f"{path}{name}__")
 
 
 def _asked(lookups: Any) -> set[str]:
@@ -111,28 +111,26 @@ def _is_on() -> bool:
     return bool(getattr(settings, "LOAD_RELATIONS", True))
 
 
-def completed(asked: Any, kind: Any) -> Any:
-    """The query with the relations that it lacks: with a join, or with another query when it could change this one."""
-    if not _is_on() or not (tree := read(kind, asked.model)):
+def completed(asked: Any, kinds: tuple[Any, ...]) -> Any:
+    """The query with the relations that it lacks."""
+    if not _is_on() or not (tree := _read(kinds, asked.model)):
         return asked
-    state, query = vars(asked), asked.query
+    state, related = vars(asked), asked.query.select_related
     usual: Any = is_usual  # its argument is a class, which mypy finds not hashable
     is_read = state["_result_cache"] is not None or state["_iterable_class"] is not ModelIterable
-    if is_read or query.combinator or not usual(type(asked)):
+    if is_read or asked.query.combinator or not usual(type(asked)):
         return asked
-    is_simple = not (query.distinct or query.group_by or query.select_for_update or settings.DATABASE_ROUTERS)
-    can_join = is_simple and query.select_related is not True and query.deferred_loading == (frozenset(), True)
-    selected: Any = query.select_related or {}
-    joined = selected if can_join else None
-    missing = [*_missing(asked.model, tree, _asked(state["_prefetch_related_lookups"]), joined)]
-    if joins := [path for path, is_join in missing if is_join]:
-        asked = asked.select_related(*joins)
-    if others := [path for path, is_join in missing if not is_join]:
-        asked = asked.prefetch_related(*others)
-    return asked
+    there = _asked(state["_prefetch_related_lookups"])
+    there |= {*_joins(related)} if isinstance(related, dict) else set()
+    there |= {field.name for field in state["_known_related_objects"]}
+    if not (missing := [*_missing(asked.model, tree, there)]):
+        return asked
+    found = asked.prefetch_related(*missing)
+    vars(found)[ADDED] = frozenset(missing)
+    return found
 
 
-@cache
+@with_its_class
 def _cached_as(model: Any, name: str) -> str:
     """The name under which an object keeps the list of `prefetch_related`."""
     descriptor: Any = getattr(model, name)
@@ -167,12 +165,12 @@ def _lacking(objects: list[Any], tree: Tree, path: str = "") -> Iterator[str]:
 
 
 def _paths(model: Any, tree: Tree) -> Iterator[str]:
-    return (path for path, _ in _missing(model, tree, set(), None))
+    return _missing(model, tree, set())
 
 
-def lacking(objects: Any, kind: Any) -> list[str]:
+def lacking(objects: Any, kinds: tuple[Any, ...]) -> list[str]:
     """What to load before these objects are read."""
-    if not (objects and _is_on() and isinstance(first := objects[0], Model) and (tree := read(kind, type(first)))):
+    if not (objects and _is_on() and isinstance(first := objects[0], Model) and (tree := _read(kinds, type(first)))):
         return []
     # one that is not saved has no relations to ask for
     return [] if any(getattr(one, "pk", None) is None for one in objects) else [*_lacking(objects, tree)]

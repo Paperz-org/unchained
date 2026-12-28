@@ -12,6 +12,7 @@ from django.db.models import Count, Prefetch
 from django.test.utils import CaptureQueriesContext
 from pydantic import Field
 
+from tests.conftest import ARE_ON
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema, Status, paginate
 from unchained.testing import TestAsyncClient, TestClient
@@ -83,7 +84,7 @@ def asked(response: Any, view: Callable[[], Any]) -> tuple[Any, list[str]]:
 
 
 def both(response: Any, view: Callable[[], Any], monkeypatch: pytest.MonkeyPatch, settings: Any) -> tuple[int, int]:
-    """How many queries with and without: the answers are the same."""
+    """How many queries with and without: the answers are the same"""
     settings.LOAD_RELATIONS = False
     expected, without = asked(response, view)
     settings.LOAD_RELATIONS = True
@@ -93,22 +94,28 @@ def both(response: Any, view: Callable[[], Any], monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.parametrize(
-    ("response", "view", "queries", "without"),
+    ("response", "view", "by_rows", "by_objects", "without"),
     [
-        (list[Listed], lambda: Book.objects.order_by("title"), 2, 13),
-        (list[ListedStruct], lambda: Book.objects.order_by("title"), 2, 13),
-        (list[Resolved], lambda: Book.objects.order_by("title"), 2, 13),
-        (list[Titled], lambda: Book.objects.order_by("title"), 1, 1),
-        (list[Listed], lambda: Book.objects.order_by("title")[1:3], 2, 5),
-        (list[Listed], lambda: [*Book.objects.order_by("title")], 3, 13),
-        (list[Listed], lambda: Book.objects.order_by("title").select_related("author"), 2, 7),
-        (list[Listed], lambda: Book.objects.order_by("title").select_related(), 2, 7),
-        (list[Listed], lambda: Book.objects.order_by("title").prefetch_related("author", "tags"), 3, 3),
-        (list[Listed], lambda: Book.objects.order_by("title").select_related("author").prefetch_related("tags"), 2, 2),
-        (list[Listed], lambda: Book.objects.order_by("title").distinct(), 3, 13),
-        (list[Listed], lambda: Book.objects.order_by("title").annotate(count=Count("tags")), 3, 13),
-        (list[Listed], lambda: Book.objects.order_by("title").only("title", "author"), 3, 13),
-        (list[Listed], lambda: Book.objects.none(), 0, 0),
+        (list[Listed], lambda: Book.objects.order_by("title"), 2, 3, 13),
+        (list[ListedStruct], lambda: Book.objects.order_by("title"), 2, 3, 13),
+        (list[Resolved], lambda: Book.objects.order_by("title"), 3, 3, 13),
+        (list[Titled], lambda: Book.objects.order_by("title"), 1, 1, 1),
+        (list[Listed], lambda: Book.objects.order_by("title")[1:3], 2, 3, 5),
+        (list[Listed], lambda: [*Book.objects.order_by("title")], 3, 3, 13),
+        (list[Listed], lambda: Book.objects.order_by("title").select_related("author"), 2, 2, 7),
+        (list[Listed], lambda: Book.objects.order_by("title").select_related(), 2, 2, 7),
+        (list[Listed], lambda: Book.objects.order_by("title").prefetch_related("author", "tags"), 3, 3, 3),
+        (
+            list[Listed],
+            lambda: Book.objects.order_by("title").select_related("author").prefetch_related("tags"),
+            2,
+            2,
+            2,
+        ),
+        (list[Listed], lambda: Book.objects.order_by("title").distinct(), 3, 3, 13),
+        (list[Listed], lambda: Book.objects.order_by("title").annotate(count=Count("tags")), 3, 3, 13),
+        (list[Listed], lambda: Book.objects.order_by("title").only("title", "author"), 3, 3, 13),
+        (list[Listed], lambda: Book.objects.none(), 0, 0, 0),
         (
             list[Listed],
             lambda: Book.objects.order_by("title").prefetch_related(
@@ -116,17 +123,26 @@ def both(response: Any, view: Callable[[], Any], monkeypatch: pytest.MonkeyPatch
             ),
             3,
             3,
+            3,
         ),
-        (list[Shelf], lambda: Author.objects.order_by("name"), 3, 13),
-        (Shelf, lambda: Author.objects.get(name="Ann 2"), 3, 3),
-        ({200: list[Titled], 201: list[Listed]}, lambda: Status(201, Book.objects.order_by("title")), 2, 13),
-        ({200: Titled, ...: list[Listed]}, lambda: Status(404, Book.objects.order_by("title")), 2, 13),
+        (list[Shelf], lambda: Author.objects.order_by("name"), 3, 3, 13),
+        (Shelf, lambda: Author.objects.get(name="Ann 2"), 3, 3, 3),
+        ({200: list[Titled], 201: list[Listed]}, lambda: Status(201, Book.objects.order_by("title")), 2, 3, 13),
+        ({200: Titled, ...: list[Listed]}, lambda: Status(404, Book.objects.order_by("title")), 2, 3, 13),
     ],
 )
 def test_as_few_queries_as_can_be(
-    response: Any, view: Any, queries: int, without: int, monkeypatch: pytest.MonkeyPatch, settings: Any
+    response: Any,
+    view: Any,
+    by_rows: int,
+    by_objects: int,
+    without: int,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Any,
 ) -> None:
-    assert both(response, view, monkeypatch, settings) == (queries, without)
+    """A join only comes with rows, which are read by the patches."""
+    expected = by_rows if ARE_ON else by_objects
+    assert both(response, view, monkeypatch, settings) == (expected, without)
 
 
 def test_a_locked_row_is_locked_alone() -> None:
@@ -164,7 +180,8 @@ def test_pages(response: Any) -> None:
         page = TestClient(api).get("/?limit=3").json()
     assert page["count"] == 6
     assert [len(one["tags"]) for one in page["items"]] == [0, 1, 2]
-    assert len(queries) == 3  # the books with their author, how many there are, the tags
+    # the books, with their author when they are read from rows, how many there are, the tags
+    assert len(queries) == (3 if ARE_ON else 4)
 
 
 @pytest.mark.django_db(transaction=True)

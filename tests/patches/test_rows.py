@@ -161,7 +161,7 @@ def test_a_query_already_read_is_not_asked_again(books: list[Book], used: list[b
 @pytest.mark.parametrize("kind", [Title, TitleStruct])
 def test_only_the_columns_of_the_answer_are_asked(books: list[Book], kind: Any) -> None:
     api = API()
-    api.get("/", response=list[kind])(lambda: Book.objects.select_related("author"))
+    api.get("/", response=list[kind])(lambda: Book.objects.select_related("author").order_by("title"))
     with CaptureQueriesContext(connection) as queries:
         TestClient(api).get("/")
     [asked] = [query["sql"] for query in queries]
@@ -364,7 +364,7 @@ def louder(view: Any) -> Any:
 
 
 def paged(monkeypatch: pytest.MonkeyPatch, make: Any, kind: Any, query: str, is_async: bool) -> tuple[Any, bool]:
-    """The page, once it is what objects give with as many queries, and whether rows were read."""
+    """The page, once it is what objects give without more queries, and whether rows were read."""
     from unchained._patches.ninja import pagination
 
     read: list[Any] = []
@@ -384,7 +384,8 @@ def paged(monkeypatch: pytest.MonkeyPatch, make: Any, kind: Any, query: str, is_
             client = TestAsyncClient(api) if is_async else TestClient(api)
             answer: Any = async_to_sync(client.get)(f"/?{query}") if is_async else client.get(f"/?{query}")
         found.append((answer.status_code, answer.json(), len(sent)))
-    assert found[0] == found[1]
+    assert found[0][:2] == found[1][:2]
+    assert found[0][2] <= found[1][2]  # a relation may come with the rows
     return found[0][1], bool(read)
 
 

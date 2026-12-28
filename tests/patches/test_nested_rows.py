@@ -113,6 +113,8 @@ def everything() -> QuerySet[Book]:
         lambda: everything().filter(title="none"),
         lambda: everything().filter(pk__in=[]),
         lambda: everything().reverse().using("default"),
+        lambda: Book.objects.prefetch_related("author", "tags").order_by("title"),
+        lambda: Book.objects.prefetch_related("author", "tags"),
     ],
 )
 def test_the_same_answers(kind: Any, make: Callable[[], Any]) -> None:
@@ -154,7 +156,6 @@ def test_lists_in_lists() -> None:
     [
         (Listed, lambda: Book.objects.order_by("title")),  # Django asks for each author, and for each list
         (Listed, lambda: Book.objects.select_related("author").order_by("title")),
-        (Listed, lambda: Book.objects.prefetch_related("author", "tags").order_by("title")),
         (Listed, lambda: everything().prefetch_related("author__book_set")),
         (Titled, lambda: Book.objects.prefetch_related("tags").order_by("title")),
         (Listed, lambda: Book.objects.select_related().prefetch_related("tags").order_by("title")),

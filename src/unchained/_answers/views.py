@@ -10,14 +10,15 @@ from .._patches import ARE_ON
 from .._structs import Struct
 from .._structs import planned as of_struct
 from . import relations
-from .plans import can_read, read
+from .plans import read, reading
 from .schemas import planned as of_schema
 
 
 class Answer(NamedTuple):
     """What is declared for a status."""
 
-    kind: Any
+    #: the schemas and structs in it
+    kinds: tuple[Any, ...]
     #: what a list is made of, None for any other answer
     item: Any
 
@@ -31,11 +32,12 @@ PAGE = "_unchained_page"
 def _one(response: Any) -> Answer | None:
     if response in (None, NOT_SET):
         return None
+    kinds = tuple(relations.kinds_in(response))
     if get_origin(response) is not list:
-        return Answer(response, None)
+        return Answer(kinds, None)
     kind: Any = next(iter(get_args(response)))
     marks: tuple[Any, ...] = getattr(kind, "__metadata__", ())
-    return Answer(response, kind.__origin__ if len(marks) == 1 and isinstance(marks[0], Struct) else kind)
+    return Answer(kinds, kind.__origin__ if len(marks) == 1 and isinstance(marks[0], Struct) else kind)
 
 
 def declared(response: Any) -> Declared:
@@ -57,7 +59,7 @@ def completed(result: Any, kinds: Declared) -> Any:
     value, one = _asked(result, kinds)
     if not one or not isinstance(value, QuerySet):
         return result
-    value = relations.completed(value, one.kind)
+    value = relations.completed(value, one.kinds)
     return Status(result.status_code, value) if isinstance(result, Status) else value
 
 
@@ -67,7 +69,7 @@ def lacking(result: Any, kinds: Declared) -> tuple[Any, ...]:
     if type(value) is dict:  # a page
         value = next((held for held in value.values() if type(held) is list), None)
     objects = value if type(value) is list else [value] if isinstance(value, Model) else None
-    lookups = relations.lacking(objects, one.kind) if one and objects else None
+    lookups = relations.lacking(objects, one.kinds) if one and objects else None
     return (objects, *lookups) if lookups else ()
 
 
@@ -78,7 +80,7 @@ def plan(result: Any, kinds: Declared) -> Any:
         return None
     model: Any = value.model
     found = of_struct(one.item, model) or of_schema(one.item, model)
-    return found if found and can_read(value, found) else None
+    return reading(value, found) if found else None
 
 
 def paged(result: Any, kinds: Declared) -> Any:
