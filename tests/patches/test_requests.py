@@ -5,7 +5,9 @@ import copy
 import gc
 import pickle
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any
 from weakref import ref
@@ -15,12 +17,13 @@ from django.contrib import auth
 from django.contrib.auth.middleware import AuthenticationMiddleware
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.messages.middleware import MessageMiddleware
-from django.core.files.uploadhandler import MemoryFileUploadHandler
+from django.core.files.uploadhandler import FileUploadHandler, MemoryFileUploadHandler
 from django.core.handlers.asgi import ASGIRequest
 
+from tests.servers import STUCK
 from unchained._patches.django.listening import Listening
 from unchained._patches.django.middleware import Authentication, Messages
-from unchained._patches.django.requests import Request
+from unchained._patches.django.requests import Request, _Once
 
 BODY = b'--x\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\n\r\nhello\r\n--x--\r\n'
 OURS = type("Auth", (Authentication, AuthenticationMiddleware), {}), type("Msg", (Messages, MessageMiddleware), {})
@@ -69,6 +72,7 @@ def test_a_request_leaves_at_once(use: Callable[[Any], None]) -> None:
     for kind, middleware, leaves in ((Request, OURS, True), (ASGIRequest, DJANGO, False)):
         request = request_of(kind, middleware)
         use(request)
+        request.close()  # as Django does once the answer is sent
         known = ref(request)
         del request
         assert (known() is None) is leaves
@@ -112,6 +116,86 @@ def test_a_handler_of_the_view_keeps_what_it_has() -> None:
     assert request.FILES["f"].name == "a.txt"
     assert request.upload_handlers[0] is mine
     assert mine.request is None
+
+
+class Handler(FileUploadHandler):
+    """With nothing of what Django's own `__init__` sets."""
+
+    def __init__(self, request: Any = None) -> None:
+        self.size = 0
+
+    def receive_data_chunk(self, raw_data: bytes, start: int) -> None:
+        self.size += len(raw_data)
+
+    def file_complete(self, file_size: int) -> None:
+        pass
+
+
+class Fixed(MemoryFileUploadHandler):
+    """That cannot be given another request."""
+
+    @property
+    def request(self) -> Any:
+        return "mine"
+
+    @request.setter
+    def request(self, request: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize("make", [Handler, Fixed, MemoryFileUploadHandler])
+@pytest.mark.parametrize("is_given", [True, False])
+def test_upload_handlers_are_left_as_they_are(settings: Any, make: Any, is_given: bool) -> None:
+    settings.FILE_UPLOAD_HANDLERS = [f"{__name__}.{make.__name__}"]
+    said = []
+    for kind in (Request, ASGIRequest):
+        request = request_of(kind)
+        if is_given:
+            request.upload_handlers = [make(request)]
+        assert request.POST == {}
+        [handler] = request.upload_handlers
+        request.close()
+        del request
+        gc.collect()
+        known = getattr(handler, "request", None)
+        said.append((getattr(handler, "size", None), getattr(known, "method", known)))
+    assert said[0] == said[1]
+
+
+def test_a_lazy_object_read_by_two_threads() -> None:
+    """The second one saw that nothing was made, then goes on once the first is done."""
+    both_saw, first_is_done = Barrier(2), Event()
+
+    class Slow(_Once):
+        def _setup(self) -> None:
+            is_first = both_saw.wait(STUCK) == 0
+            if not is_first:
+                assert first_is_done.wait(STUCK)
+            super()._setup()
+            if is_first:
+                first_is_done.set()
+
+    lazy = Slow(lambda: "me")
+    with ThreadPoolExecutor(2) as pool:
+        assert [*pool.map(str, [lazy, lazy])] == ["me", "me"]
+    assert [str(lazy), copy.copy(lazy)] == ["me", "me"]
+
+
+@pytest.mark.parametrize("name", ["user", "_messages"])
+def test_what_is_made_later_is_the_same_for_two_threads(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    both_make = Barrier(2)
+    later = vars(Request)[name]
+    make = later.make
+
+    def slow(request: Any) -> Any:
+        both_make.wait(STUCK)
+        return make(request)
+
+    monkeypatch.setattr(later, "make", slow)
+    request = request_of(Request, OURS)
+    with ThreadPoolExecutor(2) as pool:
+        one, other = pool.map(lambda _: getattr(request, name), range(2))
+    assert one is other is getattr(request, name)
 
 
 @pytest.mark.usefixtures("no_collector")
