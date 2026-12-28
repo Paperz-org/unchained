@@ -222,15 +222,29 @@ def test_the_next_request_is_not_concerned(folder: Path, age: str) -> None:
 def test_no_connection_waits_with_its_thread(folder: Path, path: str) -> None:
     """`CONN_MAX_AGE` is 0: they end with the request."""
     script = f"""
-        from unchained._patches.asgiref import _workers
+        from concurrent.futures import Future
+        from unchained._patches import asgiref
+
+        leave, shutdown, leaving = asgiref._leave, asgiref.RequestThread.shutdown, []
+
+        def told(worker):
+            "A thread looks at itself after the request, then waits for the next one or ends."
+            try:
+                leave(worker)
+            finally:
+                next(done for one, done in leaving if one is worker and not done.done()).set_result(None)
+
+        def noted(self, *args, **options):
+            if self.worker:
+                leaving.append((self.worker, Future()))
+            shutdown(self, *args, **options)
+
+        asgiref._leave, asgiref.RequestThread.shutdown = told, noted
 
         async def everything(handler):
             await asyncio.gather(*(alone(handler, "{path}") for _ in range(4)))
-            for worker in [*_workers]:  # what they still have to do
-                await asyncio.wrap_future(worker.submit(int))
-            for thread in threading.enumerate():
-                if thread.name.startswith("unchained") and all(thread not in one._threads for one in _workers):
-                    await asyncio.to_thread(thread.join)
+            for _, done in leaving:
+                await asyncio.wrap_future(done)
             return open_connections()
         """
     assert both(folder, script)[1] == 0
