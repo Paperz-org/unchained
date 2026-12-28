@@ -10,7 +10,7 @@ import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
-from functools import cache, partial, wraps
+from functools import lru_cache, partial, wraps
 from inspect import Parameter
 from typing import Annotated, Any, NamedTuple, TypeVar, get_args, get_origin
 
@@ -65,7 +65,7 @@ class Needs(NamedTuple):
     parsed: dict[str, Parameter]
 
 
-@cache
+@lru_cache(maxsize=1024)
 def _needs(call: Call) -> Needs:
     needs = Needs({}, [], {})
     for name, param in inspect.signature(call, eval_str=True).parameters.items():
@@ -94,7 +94,7 @@ def _tree(call: Call) -> Generator[Call]:
         yield from _tree(dependency.call)
 
 
-@cache
+@lru_cache(maxsize=1024)
 def _is(check: Callable[[Any], bool], call: Any) -> bool:
     """`check`, for functions and for objects with a `__call__`."""
     return check(call) or (not inspect.isclass(call) and check(call.__call__))

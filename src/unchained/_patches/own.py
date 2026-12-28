@@ -83,7 +83,8 @@ def replace(owner: Any, name: str, ours: Any, *libraries: str) -> None:
 
     One that another package put there stays, and calls the library's as before.
     """
-    if is_own(getattr(owner, name), *libraries):
+    found = getattr(owner, name)
+    if found is getattr(object, name, None) or is_own(found, *libraries):  # or no one gave it any
         setattr(owner, name, ours)
 
 

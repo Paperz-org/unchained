@@ -159,3 +159,20 @@ def test_a_class_is_read_while_another_thread_keeps_something_in_it() -> None:
         patched.setattr(own, "is_own", lambda _: True)
         assert own.keeps(Kind, Base)
     assert seen == ["one", "two"]
+
+
+def test_a_method_that_only_python_gives_can_be_added() -> None:
+    class Held:
+        __module__ = "ninja.schema"
+
+    def made(cls: Any) -> Any:
+        return object.__new__(cls)
+
+    own.replace(Held, "__new__", made)
+    assert vars(Held)["__new__"] is made
+
+    def other(cls: Any) -> Any:
+        return object.__new__(cls)
+
+    own.replace(Held, "__new__", other)  # `made` is not of a library
+    assert vars(Held)["__new__"] is made

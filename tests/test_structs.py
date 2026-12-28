@@ -681,7 +681,8 @@ def test_a_wrong_body_is_the_fault_of_the_client(body: bytes) -> None:
     client: Any = TestClient(api)
     found = [client.post(f"/{path}", data=body, content_type="application/json") for path in ("struct", "schema")]
     assert found[0].status_code == found[1].status_code
-    assert found[0].status_code in (400, 422)
+    # the one that is only deep is right: from Python 3.14 on, `json` reads it
+    assert found[0].status_code in ((200, 400, 422) if body.endswith(b"]}") else (400, 422))
 
 
 def test_a_struct_reads_what_a_schema_does() -> None:
