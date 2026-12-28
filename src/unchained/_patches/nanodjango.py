@@ -25,6 +25,23 @@ for _plugin in get_contrib_plugins():
     if find_spec(_plugin.rpartition(".")[2]) is None:
         sys.modules.setdefault(_plugin, ModuleType(_plugin))
 
+
+def _not_applied():
+    """The migrations the database does not have, in a sentence."""
+    from django.db import OperationalError, connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    try:
+        executor = MigrationExecutor(connection)
+        plan = executor.migration_plan(executor.loader.graph.leaf_nodes())
+    except OperationalError as error:  # the server can start before its database
+        return f"The migrations can't be checked: {error}"
+    finally:
+        connection.close()
+    apps_behind = ", ".join(sorted({migration.app_label for migration, _ in plan}))
+    return f"Migrations to apply, with `unchained migrations apply`: {len(plan)}, in {apps_behind}" if plan else ""
+
+
 _lock = RLock()
 _missing = object()
 
@@ -102,11 +119,11 @@ class Django(nanodjango.Django):
         # one server for all: the views never change it
         return True
 
-    def serve(self, host=None, username=None, password=None):
+    def serve(self, host=None):  # pyright: ignore[reportIncompatibleMethodOverride]  # ty: ignore[incompatible-method-override]
+        """Only a server: the database is the deployment's, which `migrations apply` brings up to date once for all."""
         import uvicorn
 
-        self._prepare(is_prod=True)
-        host, port = self._prestart(host, username=username, password=password)
+        host, port = self._ready(host)
         uvicorn.run(
             f"{self.app_name}:{self.instance_name}",
             host=host,
@@ -115,6 +132,14 @@ class Django(nanodjango.Django):
             # uvicorn's 5 seconds count the start of a process too: a slow machine killed each one before its end
             timeout_worker_healthcheck=30,
         )
+
+    def _ready(self, host):
+        """What precedes any production server. The address it is asked to have."""
+        self._prepare(is_prod=True)
+        if missing := _not_applied():
+            print(missing, file=sys.stderr)
+        address, _, port = (sys.argv[1] if host is None and len(sys.argv) > 1 else host or "").partition(":")
+        return address or "0.0.0.0", int(port or 8000)
 
     def _handler(self, handler):
         """Django's handler, answering with the urls of this app."""

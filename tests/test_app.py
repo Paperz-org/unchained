@@ -310,6 +310,59 @@ def test_a_process_slow_to_start_is_left_the_time(tmp_path: Path) -> None:
         assert "died" not in log.read_text()
 
 
+def test_production_leaves_the_database_alone(tmp_path: Path) -> None:
+    source = """
+        from django.db import models
+        from unchained import Unchained
+
+        app = Unchained(ALLOWED_HOSTS=["*"])
+
+        class Thing(models.Model):
+            name = models.TextField()
+
+        @app.get("/")
+        def count() -> int:
+            return Thing.objects.count()
+
+        if __name__ == "__main__":
+            app.serve()
+        """
+    write(tmp_path, source)
+    commands = [(UNCHAINED, "serve", "127.0.0.1:PORT"), ("python", "main.py", "127.0.0.1:PORT")]
+    tables = "import main; from django.db import connection; result = connection.introspection.table_names()"
+
+    def said() -> str:
+        [log] = tmp_path.glob("server-*.log")
+        text = log.read_text()
+        log.unlink()
+        return text
+
+    for command in commands:
+        with serving(*command, cwd=tmp_path) as client:
+            assert client.get("/api/").status_code == 500
+            assert client.get("/static/admin/css/base.css").status_code == 200
+        assert not (tmp_path / "migrations").exists() and probe(tmp_path, tables) == []
+        assert "Migrations to apply, with `unchained migrations apply`: " in said()
+
+    ok(UNCHAINED, "migrations", "create", cwd=tmp_path)
+    ok(UNCHAINED, "migrations", "apply", cwd=tmp_path)
+    users = "import main; from django.contrib.auth.models import User; result = User.objects.count()"
+    for command in commands:
+        with serving(*command, cwd=tmp_path) as client:
+            assert client.get("/api/").json() == 0
+        assert probe(tmp_path, users) == 0
+        assert "igrations" not in said()
+
+
+def test_production_starts_before_its_database(tmp_path: Path) -> None:
+    away = "{'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': 'not/there/db.sqlite3'}}"
+    write(tmp_path, f"from unchained import Unchained\n\napp = Unchained(ALLOWED_HOSTS=['*'], DATABASES={away})")
+    with serving(UNCHAINED, "serve", "127.0.0.1:PORT", cwd=tmp_path) as client:
+        assert client.get("/api/docs").status_code == 200
+        [log] = tmp_path.glob("server-*.log")
+        assert "The migrations can't be checked: unable to open database file" in log.read_text()
+
+
 @pytest.mark.parametrize("kind", ["def", "async def"])
 def test_production_has_one_server_whatever_the_views(tmp_path: Path, kind: str) -> None:
     source = f"""

@@ -146,6 +146,8 @@ def test_an_app_uses_the_async_driver_by_itself(tmp_path: Path, database: dict[s
     engine = "import main; from django.db import connection; result = connection.settings_dict['ENGINE']"
     assert probe(tmp_path, engine) == database["ENGINE"].replace("django.db.backends", "unchained.asyncdb")
 
+    ok("unchained", "migrations", "create", cwd=tmp_path)
+    ok("unchained", "migrations", "apply", cwd=tmp_path)
     with serving("unchained", "serve", "127.0.0.1:PORT", cwd=tmp_path) as client:
         assert client.get("/api/notes").json() == []
         assert client.post("/api/notes?text=b").json() == {"text": "b"}

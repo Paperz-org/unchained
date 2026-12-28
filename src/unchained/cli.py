@@ -52,7 +52,6 @@ def cli() -> None:
 
 
 cli.add_command(nanodjango.run)
-cli.add_command(nanodjango.serve)
 cli.add_command(nanodjango.manage)
 
 
@@ -68,6 +67,14 @@ def start(app: App, host: str, port: int, reload: bool) -> None:
     folder = str(app.app_path.parent)
     target = f"{app.app_name}:{app.instance_name}._asgi_dev"
     uvicorn.run(target, host=host, port=port, reload=reload, interface="asgi3", app_dir=folder)
+
+
+@cli.command()
+@app_argument
+@click.argument("host", default="", metavar="[HOST:PORT]")
+def serve(app: App, host: str) -> None:
+    """Start the production server. The migrations are yours to apply before, with `migrations apply`."""
+    app.serve(host)
 
 
 @cli.group()

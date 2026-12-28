@@ -4,7 +4,7 @@
 | --- | --- |
 | `unchained run [HOST:PORT]` | Create and apply the migrations, create an admin, start with reload |
 | `unchained start [--host] [--port] [--no-reload]` | Start with reload, and nothing else |
-| `unchained serve [HOST:PORT]` | The production server |
+| `unchained serve [HOST:PORT]` | The production server, with the static files. It says which migrations are missing, and applies none |
 | `unchained migrations create [NAME]` | Write the migrations |
 | `unchained migrations apply [APP] [MIGRATION]` | Apply them |
 | `unchained migrations show [APP]` | List them |

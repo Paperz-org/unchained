@@ -56,7 +56,15 @@ urlpatterns = [path("api/", api.urls)]
 
 ## Deploy
 
-`DJANGO_SECRET_KEY=... unchained serve 0.0.0.0:8000` runs a production server, uvicorn, with one
-process. `WEB_CONCURRENCY=4` makes it four, each with its own state. `main:app` is also an application for any
-WSGI or ASGI server. Both refuse to start without a secret key.
+```bash
+export DJANGO_SECRET_KEY=...
+unchained migrations apply      # once for each version, whatever the number of machines
+unchained serve 0.0.0.0:8000
+```
+
+`serve` gathers the static files and runs uvicorn, with one process. `WEB_CONCURRENCY=4` makes it four, each with its
+own state. It never changes the database: it only says which migrations are missing. Write them while you develop, with
+`unchained migrations create`, and commit them. `unchained createsuperuser` makes the first account of the admin.
+
+`main:app` is also an application for any WSGI or ASGI server. All refuse to start without a secret key.
 With your own server, run `unchained collectstatic` first: the pages of the admin need it.
