@@ -5,8 +5,8 @@ Without it, each object of a list asks the database for its author, then for its
 queries. What the view asked for itself is kept as it is, and `LOAD_RELATIONS = False` leaves all of it to the view.
 
 Each relation is loaded by a query of its own, with `prefetch_related`: the query of the view does not change, so its
-rows and their order do not either. When the answer is read from rows, `plans` may turn it into a join that gives the
-same rows.
+rows do not either. When the answer is read from rows, `plans` may turn it into a join that gives the same rows, in an
+order that the database chooses if the query has none.
 """
 
 from collections.abc import Iterator

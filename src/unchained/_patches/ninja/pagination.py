@@ -25,6 +25,7 @@ from django.db.models import QuerySet
 from ..._answers import views
 from ..._answers.plans import read
 from ...asyncdb import run_sync
+from ..own import is_own, replace
 
 
 def _is_usual(pagination: Any, base: Any, rows: Any) -> bool:
@@ -104,7 +105,9 @@ def _patched(kind: Any, base: Any) -> None:
         found["count"] = await self._aitems_count(queryset) if count is None else count
         return found
 
-    kind.paginate_queryset, kind.apaginate_queryset = ours, aours
+    if is_own(paginate, "ninja") and is_own(apaginate, "ninja"):  # they go together
+        replace(kind, "paginate_queryset", ours, "ninja")
+        replace(kind, "apaginate_queryset", aours, "ninja")
 
 
 def apply() -> None:

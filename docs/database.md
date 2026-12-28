@@ -92,6 +92,10 @@ The objects are still made when they matter: a schema with `resolve_` methods, a
 `annotate` or `distinct`, a page of `@paginate`, a queryset or a model that changes how objects are loaded, or a
 listener of `pre_init` or `post_init`.
 
+Give an order to a list when its order matters. Without `order_by`, or when several objects are equal in it, the
+database is free to choose which comes first, and it may choose differently than for the query that Django alone makes.
+For pages, end the order with a unique column, such as `order_by("-published", "pk")`.
+
 ### Relations
 
 An answer loads the relations that its schema reads:
@@ -112,7 +116,8 @@ This makes two queries: the books with their author, then all their tags. Django
 the tags of each book, which is 41 queries for 20 books, and an error in an async view.
 
 What the view asks for with `select_related` or `prefetch_related` is kept, a `Prefetch` with its own queryset too:
-only what is missing is added. This does not see what a `resolve_` method reads: ask for it in the view.
+only what is missing is added. No object leaves the list because a relation has nothing: a foreign key whose object is
+gone gives `null` if the field allows it. This does not see what a `resolve_` method reads: ask for it in the view.
 
 To choose all of it yourself, turn it off for the app:
 

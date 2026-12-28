@@ -21,6 +21,7 @@ from ninja import schema as ninja_schema
 
 from ..._keeping import with_its_class
 from ..django.models import is_column
+from ..own import replace
 
 
 @with_its_class
@@ -52,4 +53,4 @@ def _new(cls: Any, values: Any, schema: Any, context: Any = None) -> Any:
 def apply() -> None:
     # https://github.com/vitalik/django-ninja/pull/1861 removes it: ninja then does without it by itself
     if getter := getattr(ninja_schema, "DjangoGetter", None):
-        getter.__new__ = _new
+        replace(getter, "__new__", _new, "ninja")

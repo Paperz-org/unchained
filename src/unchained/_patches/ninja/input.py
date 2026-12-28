@@ -32,6 +32,7 @@ from ..._answers.nodes import Left, closed, is_ninja, is_simple, opened, rebuilt
 from ..._answers.schemas import rebuilt_validator
 from ..._keeping import with_its_class
 from ..._structs import read
+from ..own import replace
 
 #: What it chooses depends on what is inside: it keeps ninja's code
 _UNIONS = {"union", "tagged-union"}
@@ -267,7 +268,5 @@ def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
 
 
 def apply() -> None:
-    model: Any = ParamModel
-    model.resolve = classmethod(_resolve)
-    headers: Any = HeaderModel
-    headers.get_request_data = classmethod(_sent_headers)
+    replace(ParamModel, "resolve", classmethod(_resolve), "ninja")
+    replace(HeaderModel, "get_request_data", classmethod(_sent_headers), "ninja")

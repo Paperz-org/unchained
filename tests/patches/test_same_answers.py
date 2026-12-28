@@ -10,8 +10,8 @@ from typing import Annotated, Any, ClassVar
 
 import pytest
 from django.contrib.auth.models import User
-from django.db import connection, models
-from django.test.utils import CaptureQueriesContext, isolate_apps
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from ninja.operation import Operation
 from ninja.streaming import JSONL, SSE
 from pydantic import (
@@ -27,7 +27,7 @@ from pydantic import (
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Schema
-from unchained._answers import nodes, plans, schemas, views
+from unchained._answers import nodes, schemas, views
 from unchained._patches.ninja import input as input_patch
 from unchained._patches.ninja import output as output_patch
 from unchained.renderers import MsgspecRenderer
@@ -505,66 +505,34 @@ def test_an_object_that_the_view_has_is_not_read_again(books: list[Book], view: 
     assert TestClient(api).get("/").json() == [{"title": "Book 0", "author": {"name": view}}]
 
 
-def test_a_query_without_an_order_has_the_rows_of_django() -> None:
-    """An index that has all that is asked would be read in its own order, in place of the table."""
+def test_an_order_that_leaves_equal_rows_gives_them_all() -> None:
+    """The database may choose which of them comes first: only the columns of the answer are asked."""
 
     class Known(Schema):
         username: str
 
     for name in "zyxab":
         User.objects.create(username=name)
-    for view in (
-        User.objects.all,
-        lambda: User.objects.all()[:2],
-        lambda: User.objects.filter(username__gt="a")[:2],
-        lambda: User.objects.order_by("is_staff")[:2],
-    ):
-        expected = [one.username for one in view()]
-        api = API()
-        api.get("/", response=list[Known])(view)
-        assert [one["username"] for one in TestClient(api).get("/").json()] == expected
+    api = API()
+    api.get("/", response=list[Known])(lambda: User.objects.order_by("is_staff"))
+    with CaptureQueriesContext(connection) as queries:
+        found = TestClient(api).get("/").json()
+    assert sorted(one["username"] for one in found) == sorted("zyxab")
+    assert "password" not in queries[0]["sql"]
 
 
-def test_the_columns_that_an_index_may_have() -> None:
-    assert plans._steadied(User, {"username"}) == {"username", "password"}
-    assert plans._steadied(User, {"username", "email"}) == {"username", "email"}
-    assert plans._steadied(Tag, {"id"}) == {"id", "name"}
+@pytest.mark.parametrize("order", [(), ("in_print",), ("title",)])
+def test_a_relation_comes_with_the_rows_whatever_their_order(books: list[Book], order: tuple[str, ...]) -> None:
+    class Named(Schema):
+        name: str
 
-    @isolate_apps("tests.shelf")
-    def made(**options: Any) -> Any:
-        class Meta:
-            app_label = "shelf"
+    class Written(Schema):
+        title: str
+        author: Named
 
-        for name, value in options.items():
-            setattr(Meta, name, value)
-        fields: dict[str, Any] = {name: models.IntegerField() for name in "abc"}
-        return type("Indexed", (models.Model,), {"__module__": __name__, "Meta": Meta, **fields})
-
-    known: list[tuple[dict[str, Any], set[str]]] = [
-        ({}, {"a", "b", "c"}),
-        ({"indexes": [models.Index(fields=["-a"], include=["b"], name="x")]}, {"c"}),
-        ({"constraints": [models.UniqueConstraint(fields=["a", "b"], name="x")]}, {"c"}),
-        ({"unique_together": [("a", "c")]}, {"b"}),
-        ({"indexes": [models.Index(models.F("a").desc(), name="x")]}, set()),
-    ]
-    for options, free in known:
-        assert plans._steady(made(**options)) == free
-        if not free:
-            assert plans._steadied(made(**options), {"a"}) == {"id", "a", "b", "c"}
-
-
-@pytest.mark.parametrize(
-    ("asked", "is_settled"),
-    [
-        (lambda: Book.objects.order_by("pk"), True),
-        (lambda: Book.objects.order_by("in_print", "-title"), True),
-        (lambda: Book.objects.order_by("author_id", "id"), True),
-        (Book.objects.all, False),
-        (lambda: Book.objects.order_by("in_print"), False),
-        (lambda: Book.objects.order_by("?"), False),
-        (lambda: Book.objects.order_by("author__id"), False),
-        (lambda: Book.objects.order_by("pk").extra(order_by=["in_print"]), False),
-    ],
-)
-def test_an_order_that_gives_each_row_its_place(asked: Callable[[], Any], is_settled: bool) -> None:
-    assert plans._is_settled(asked().query) is is_settled
+    api = API()
+    api.get("/", response=list[Written])(lambda: Book.objects.order_by(*order))
+    with CaptureQueriesContext(connection) as queries:
+        found = TestClient(api).get("/").json()
+    assert len(queries) == 1
+    assert {one["title"]: one["author"]["name"] for one in found} == {one.title: one.author.name for one in books}

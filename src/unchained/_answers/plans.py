@@ -7,11 +7,13 @@ that make them are written for each plan, as `namedtuple` writes its own.
 Django loads the relations of a list in two ways: a join (`select_related`), or another query for all the objects
 (`prefetch_related`). Rows are read in the same ways, with as many queries, and in the same order:
 
-- Only the columns of the answer are asked. When the order of the query does not give each row its place, the database
-  chooses, and an index that has all these columns would be read in place of the table: other rows would come first.
-  So a column that is in no index is asked with them (`_steady`).
-- A relation that unchained added (see `relations`) becomes a join when the order gives each row its place, by its key
-  or a unique column. It saves a query. It is an outer join: no row leaves because what it points to is missing.
+- Only the columns of the answer are asked.
+- A relation that unchained added (see `relations`) becomes a join, which saves a query. It is an outer join: no row
+  leaves because what it points to is missing.
+
+Both may change the order of a query that does not ask for one, for the database is then free to choose, as it is each
+time that a table or an index changes. A list whose order matters needs `order_by`, and a page of it one that ends with
+a unique column.
 """
 
 from collections.abc import Callable, Iterator
@@ -23,7 +25,7 @@ from types import SimpleNamespace
 from typing import Any, Concatenate, NamedTuple, ParamSpec, TypeVar
 
 from django.conf import settings
-from django.db.models import CharField, IntegerField, QuerySet
+from django.db.models import QuerySet
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ForwardOneToOneDescriptor,
@@ -155,8 +157,6 @@ class Reading(NamedTuple):
     joined: Joins
     #: the joins that the view did not ask for, as `author__country`
     added: tuple[str, ...]
-    #: whether the order of the query gives each row its place
-    is_settled: bool
 
 
 class _Places(NamedTuple):
@@ -303,22 +303,6 @@ def _can_join(plan: Plan, added: frozenset[str]) -> dict[str, tuple[Joins, tuple
     return found
 
 
-@with_its_class
-def _unique(model: Any) -> frozenset[str]:
-    """What gives each object of a model its own place when they are ordered by it."""
-    fields = [one for one in model._meta.concrete_fields if one.unique and not one.null]
-    return frozenset({"pk", *(name for one in fields for name in (one.name, one.attname))})
-
-
-def _is_settled(query: Any) -> bool:
-    """Whether the order of a query leaves nothing to the database: one of its columns is unique."""
-    ordering = query.order_by or (query.get_meta().ordering if query.default_ordering else ())
-    # Django follows an `extra(order_by=...)` before any other
-    return not query.extra_order_by and any(
-        type(one) is str and one.removeprefix("-") in _unique(query.model) for one in ordering
-    )
-
-
 def reading(asked: Any, plan: Plan) -> Reading | None:
     """How rows give what the objects of a query would, or None when they do not."""
     if not (isinstance(asked, QuerySet) and _has_rows(plan) and _is_open(asked)):
@@ -346,11 +330,10 @@ def reading(asked: Any, plan: Plan) -> Reading | None:
     if not all(_is_open(model._default_manager.all()) for model in _listed(plan)):
         return None
     added: tuple[str, ...] = ()
-    is_settled = _is_settled(query)
-    if (mine := state.get(ADDED)) and is_settled:
+    if mine := state.get(ADDED):
         for name, (its, paths) in _can_join(plan, mine).items():
             joined, added = (*joined, (name, its)), (*added, *paths)
-    return Reading(plan, joined, added, is_settled)
+    return Reading(plan, joined, added)
 
 
 @_with_its_plan
@@ -366,44 +349,18 @@ def _as_asked(joined: Joins) -> dict[str, Any]:
     return {name: _as_asked(inside) for name, inside in joined}
 
 
-@with_its_class
-def _steady(model: Any) -> frozenset[str]:
-    """The columns that are in no index that Django knows; none when one is made of expressions, which may use any."""
-    options = model._meta
-    indexes = [*options.indexes, *options.constraints]
-    if any(getattr(one, "expressions", ()) for one in indexes):
-        return frozenset()
-    names = {name for one in indexes for name in (*getattr(one, "fields", ()), *getattr(one, "include", ()))}
-    names = {name.removeprefix("-") for name in names} | {name for group in options.unique_together for name in group}
-    fields = options.concrete_fields
-    return frozenset(one.name for one in fields if not (one.unique or one.db_index or one.name in names))
-
-
-def _steadied(model: Any, names: set[str]) -> set[str]:
-    """These columns, and what it takes for the database to read the table for them."""
-    fields = {one.name: one for one in model._meta.concrete_fields}
-    steady = [name for name in fields if name in _steady(model)]
-    if not steady:
-        return {*fields}
-    if not names.isdisjoint(steady):
-        return names
-    # one that is short, and that Django does not convert
-    return names | {min(steady, key=lambda name: not isinstance(fields[name], CharField | IntegerField))}
-
-
 @_with_its_plan
-def _loading(plan: Plan, joined: Joins, by: str, is_settled: bool) -> tuple[frozenset[str], bool]:
+def _loading(plan: Plan, joined: Joins, by: str) -> tuple[frozenset[str], bool]:
     """The columns to ask for, as `only()` says it. Django adds the key."""
     read = {name for _, name in plan.columns}
     names = {field.name for field in plan.model._meta.concrete_fields if field.attname in read}
     names |= {by} if by else set()
     names |= {name for _, name, _ in plan.ones}  # the key of the object, wherever it is
-    names = names if is_settled else _steadied(plan.model, names)
     if not joined and len(names | {plan.model._meta.pk.name}) == len(plan.model._meta.concrete_fields):
         return frozenset(), True
     for _, name, inside in plan.ones:
         if name in dict(joined):
-            inner, _ = _loading(inside, dict(joined)[name], "", is_settled)
+            inner, _ = _loading(inside, dict(joined)[name], "")
             names |= {f"{name}__{one}" for one in inner or {field.name for field in inside.model._meta.concrete_fields}}
     return frozenset(names or {plan.model._meta.pk.name}), False
 
@@ -451,7 +408,7 @@ def _read(asked: Any, how: Reading, by: str = "") -> tuple[list[dict[str, Any]],
     query = asked.query.clone()
     is_added = by in _added_columns(query)
     query.select_related = _as_asked(how.joined) or False
-    query.deferred_loading = _loading(plan, how.joined, "" if is_added else by, how.is_settled)
+    query.deferred_loading = _loading(plan, how.joined, "" if is_added else by)
     for path in how.added:
         _join(query, path)
     compiler = query.get_compiler(using=asked.db)
@@ -479,14 +436,14 @@ def _ones(plan: Plan, name: str, inside: Plan, keys: list[Any], db: str) -> dict
         return {}
     key = _foreign_key(plan.model, name).target_field.name
     asked = inside.model._base_manager.using(db).filter(**{f"{key}__in": wanted})
-    found, owners = _read(asked, Reading(inside, (), (), True), key)
+    found, owners = _read(asked, Reading(inside, (), ()), key)
     return dict(zip(owners, found, strict=True))
 
 
 def _many(plan: Plan, name: str, inside: Plan, keys: list[Any], db: str) -> dict[Any, list[dict[str, Any]]]:
     """The dictionaries of related objects, by the key of their owner."""
     asked, by, owner = _related_query(plan.model, name, plan.model._meta.pk.attname, keys, db)
-    found, owners = _read(asked, Reading(inside, (), (), _is_settled(asked.query)), by)
+    found, owners = _read(asked, Reading(inside, (), ()), by)
     if owner:
         known = {value: owner(value) for value in {*owners}}
         owners = [known[value] for value in owners]

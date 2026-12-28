@@ -41,6 +41,7 @@ from ..._answers.views import Page
 from ..._keeping import with_its_class
 from ..._structs import write
 from ...routing import OURS, Encoder, Renderer
+from ..own import replace
 
 _ninja: Any = Operation._result_to_response
 _fallback = Encoder().default
@@ -193,6 +194,5 @@ def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpR
 
 
 def apply() -> None:
-    operation: Any = Operation
-    operation._result_to_response = _answer
-    operation._validate_stream_item = _item
+    replace(Operation, "_result_to_response", _answer, "ninja")
+    replace(Operation, "_validate_stream_item", _item, "ninja")
