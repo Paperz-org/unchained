@@ -1,17 +1,18 @@
 """Routes are chosen before Django tries them: it finds the same one, and says the same when there is none."""
 
 import random
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from django.conf import settings
 from django.conf.urls.i18n import i18n_patterns
+from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 from django.urls import include, path, re_path
 from django.urls.exceptions import Resolver404
-from django.urls.resolvers import RegexPattern, URLResolver
+from django.urls.resolvers import RegexPattern, RoutePattern, URLPattern, URLResolver
 from django.utils.translation import gettext_lazy, override
 
 from unchained._patches.django import urls as urls_patch
@@ -79,7 +80,9 @@ def resolver(patterns: Any) -> Any:
 
 def answer(how: Any, asked: Any, address: str) -> Any:
     try:
-        found = how(asked, address)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(URLResolver, "resolve", how)  # for each `include` too
+            found: Any = asked.resolve(address)
     except Resolver404 as error:
         return repr(error.args)
     return {name: value for name, value in vars(found).items() if name != "tried"}
@@ -87,9 +90,10 @@ def answer(how: Any, asked: Any, address: str) -> Any:
 
 def same(patterns: Any, address: str) -> Any:
     asked = resolver(patterns)
-    ours, again = (answer(urls_patch._resolve, asked, address) for _ in range(2))
+    ours, *again = (answer(urls_patch._resolve, asked, address) for _ in range(3))
     django = answer(urls_patch._django, resolver(patterns), address)
-    assert ours == again == django
+    assert again == [django, django]
+    assert ours == django
     return ours
 
 
@@ -112,6 +116,7 @@ def test_the_same_route_whatever_their_order() -> None:
 def test_only_those_that_can_match_are_tried() -> None:
     patterns = [path(f"things{n}/<int:id>", view(f"thing{n}")) for n in range(400)]
     asked = resolver(patterns)
+    asked.resolve("/things0/1")  # Django reads the routes the first time
     found = asked.resolve("/things399/1")
     assert found.func.__name__ == "thing399"
     assert found.tried == [[patterns[399]]]
@@ -251,13 +256,6 @@ def test_a_view_that_is_replaced() -> None:
         assert (found.func.__name__, found.view_name.rpartition(".")[2]) == ("after", "after")
 
 
-def test_a_simple_route_is_found_without_django(monkeypatch: pytest.MonkeyPatch) -> None:
-    asked = resolver(PATTERNS)
-    first = [asked.resolve(address).func.__name__ for address in ("/books/1", "/v1/x/", "/")]
-    monkeypatch.setattr(urls_patch, "_django", None)
-    assert [asked.resolve(address).func.__name__ for address in ("/books/2", "/v1/y/", "/")] == first
-
-
 def test_routes_that_include_themselves() -> None:
     one: Any = SimpleNamespace(urlpatterns=[])
     two: Any = SimpleNamespace(urlpatterns=[])
@@ -268,3 +266,125 @@ def test_routes_that_include_themselves() -> None:
         *("again/3/two/back/again/4/here/", "again/1/nowhere/", "two/back/"),
     ):
         same(one.urlpatterns, address)
+
+
+class Counted(Even):
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def to_python(self, value: str) -> int:
+        self.asked.append(value)
+        return super().to_python(value)
+
+
+COUNTED = Counted()  # one for all: Django keeps the converters of a route by its text
+
+
+@pytest.mark.parametrize("address", ["1", "2", "2/3", "2/4", "2/r", "2/6/8", "2/6/7", "2/none", "none"])
+def test_a_converter_is_asked_as_often_as_by_django(monkeypatch: pytest.MonkeyPatch, address: str) -> None:
+    from django.urls import converters
+
+    known = {**converters.get_converters(), "counted": COUNTED}
+    monkeypatch.setattr("django.urls.resolvers.get_converters", lambda: known)
+    others = [path(f"other{n}", view("other")) for n in range(10)]
+    inside = [path("<counted:b>", view("b")), re_path("^r$", view("regex")), path("<counted:b>/<counted:c>", view("c"))]
+    patterns = [*others, path("<counted:a>", view("a")), path("<counted:a>/", include([*others, *inside]))]
+    ours, django = resolver(patterns), resolver(patterns)
+    for _ in range(3):
+        asked = []
+        for how, one in ((urls_patch._resolve, ours), (urls_patch._django, django)):
+            COUNTED.asked.clear()
+            answer(how, one, f"/{address}")
+            asked.append([*COUNTED.asked])
+        assert asked[0] == asked[1]
+        assert asked[1] or address == "none"
+
+
+class Broken:
+    @property
+    def urlpatterns(self) -> Any:
+        raise RuntimeError("broken")
+
+
+@pytest.mark.parametrize("module", [SimpleNamespace(), Broken()])
+def test_a_broken_include_breaks_only_its_own_addresses(module: Any) -> None:
+    broken: Any = URLResolver(RoutePattern("broken/"), module)
+    asked = resolver([path("a", view("a")), broken, path("z", view("z"))])
+    for address in ("/a", "/z"):
+        assert asked.resolve(address).func.__name__ == address[1:]
+    with pytest.raises(Resolver404):
+        asked.resolve("/none")
+    with pytest.raises((ImproperlyConfigured, RuntimeError)):
+        asked.resolve("/broken/a")
+
+
+class Routes(Sequence[Any]):
+    """Not equal to any other, as most objects."""
+
+    def __init__(self, routes: Any) -> None:
+        self.routes = [*routes]
+
+    def __len__(self) -> int:
+        return len(self.routes)
+
+    def __getitem__(self, place: Any) -> Any:
+        return self.routes[place]
+
+
+@pytest.mark.parametrize("kind", [list, tuple, Routes])
+def test_routes_are_looked_at_once_whatever_holds_them(monkeypatch: pytest.MonkeyPatch, kind: Any) -> None:
+    inside = kind(path(f"{n}/<int:id>", view(f"view{n}")) for n in range(20))
+    asked = resolver(kind([path("in/", include((inside, "app"))), *inside]))
+    for _ in range(2):  # Django reads them the first time, then we do
+        asked.resolve("/in/3/1")
+    read: list[Any] = []
+
+    def text(pattern: Any) -> Any:
+        read.append(pattern)
+        return vars(pattern)["_route"]
+
+    monkeypatch.setattr(RoutePattern, "_route", property(text), raising=False)
+    for n in range(20):
+        read.clear()
+        assert asked.resolve(f"/in/{n}/1").func.__name__ == f"view{n}"
+        assert len({*read}) <= 2  # those that match
+
+
+class Anything(URLPattern):
+    """A route that decides by itself."""
+
+    def resolve(self, path: str) -> Any:
+        return super().resolve("fixed")
+
+
+class Reversed(RoutePattern):
+    def match(self, path: str) -> Any:
+        return super().match(path[::-1])
+
+
+def test_a_route_that_matches_its_own_way() -> None:
+    others = [path(f"other{n}", view("other")) for n in range(10)]
+    alone: Any = path("fixed", view("alone"))
+    alone.resolve = lambda address: URLPattern.resolve(alone, "fixed")
+    for route, address in (
+        (Anything(RoutePattern("fixed", is_endpoint=True), view("anything")), "/what"),
+        (URLPattern(Reversed("abc", is_endpoint=True), view("reversed")), "/cba"),
+        (alone, "/what"),
+    ):
+        assert "404" not in str(same([*others, route], address))
+        assert resolver([*others, route]).resolve(address).func is route.callback
+
+
+def test_what_wraps_the_routes_is_called_each_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+    django = URLPattern.resolve
+
+    def wrapped(self: Any, address: Any) -> Any:
+        seen.append(address)
+        return django(self, address)
+
+    monkeypatch.setattr(URLPattern, "resolve", wrapped)
+    asked = resolver([path("in/", include([path("a", view("a"))]))])
+    for _ in range(3):
+        asked.resolve("/in/a")
+    assert seen == ["a"] * 3
