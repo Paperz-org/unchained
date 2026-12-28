@@ -16,6 +16,7 @@ from django.db.models.functions import Lower
 from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
+from unchained._keeping import UpToSize
 from unchained._patches.django import queries as patch
 
 pytestmark = pytest.mark.django_db
@@ -29,8 +30,8 @@ OURS = [
 
 
 @pytest.fixture(autouse=True)
-def prepared(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
-    found: dict[Any, Any] = {}
+def prepared(monkeypatch: pytest.MonkeyPatch) -> Iterator[UpToSize]:
+    found = UpToSize(1_000_000)
     monkeypatch.setattr(patch, "_prepared", found)
     yield found
 

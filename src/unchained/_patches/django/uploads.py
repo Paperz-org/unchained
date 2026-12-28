@@ -1,11 +1,18 @@
 """
 Forms with files, cut in one go when the whole body is in memory.
 
-Django reads any body as a stream: it takes and gives back small pieces to find where each part ends.
-Only this cutting is replaced: the limits, errors and upload handlers stay Django's.
+Django (5.2 to 6.1): `Parser.__iter__` reads any body as a stream, for those too large for the memory. It takes and
+gives back small pieces to find where each part ends. `parse_header_parameters` reads the header of a part as that of an
+email, which may have comments, encodings or be in several pieces.
 
-It also reads the parameters of a header as those of an email, which may have comments, encodings or be
-in several pieces. Those that have none of it are read here.
+Why change it: 1000 fields take 16 milliseconds, against 3 here. The server answers nothing else meanwhile.
+
+How: the separators are searched in the whole body, and a header that has only plain parameters is read with one
+regular expression. The limits, the errors and the upload handlers stay Django's, and so does a body on the disk.
+
+What it changes: a part always ends at its separator. When Django skips a large part, such as a file without a usable
+name, it reads what follows its first 64 kB as other parts, so a file could add fields to the form. And the body is copied
+once if it was written piece by piece: it takes twice its size, up to `FILE_UPLOAD_MAX_MEMORY_SIZE`, for that time.
 """
 
 import re
@@ -17,6 +24,8 @@ from typing import Any
 from django.http import HttpRequest, multipartparser
 from django.http import request as requests
 from django.http.multipartparser import ChunkIter, Parser
+
+from ..own import replace
 
 _cut: Any = Parser.__iter__
 _django: Any = multipartparser
@@ -31,7 +40,12 @@ _LONGEST = 1000
 
 
 def _header(line: Any, *args: Any, **options: Any) -> Any:
-    """`form-data; name="file"; filename="tea.txt"`, with the name of the header before it or not."""
+    """
+    `parse_header_parameters`, which makes an email message to read one header.
+
+    Here `form-data; name="file"; filename="tea.txt"`, with the name of the header before it or not, is read with a
+    regular expression. Django reads any that has something else, such as an encoding or a quote in a name.
+    """
     usual = _is_usual(line) if line and len(line) < _LONGEST and not args and not options else None
     if usual is None:
         return _parameters(line, *args, **options)
@@ -79,6 +93,11 @@ def _parts(body: bytes, separator: bytes, chunk_size: int) -> Iterator[_Part]:
 
 
 def _iter(self: Any) -> Iterator[Any]:
+    """
+    `Parser.__iter__`, which gives the parts of a form, each read from the stream until a separator.
+
+    Here the body is read at once when it is in memory already, and each part is a place in it. See the module.
+    """
     chunks = self._stream._producer
     if type(chunks) is not ChunkIter or not _in_memory(chunks.flo):
         yield from _cut(self)
@@ -88,7 +107,6 @@ def _iter(self: Any) -> Iterator[Any]:
 
 
 def apply() -> None:
-    parser: Any = Parser
-    parser.__iter__ = _iter
-    reading: Any = requests
-    _django.parse_header_parameters = reading.parse_header_parameters = _header
+    replace(Parser, "__iter__", _iter)
+    replace(multipartparser, "parse_header_parameters", _header)
+    replace(requests, "parse_header_parameters", _header)

@@ -1,12 +1,25 @@
 """
 A query is prepared once by its shape.
 
-The shape is all that the text of a query depends on: tables, joins, columns, comparisons, the kinds of the values.
-Django works out what `filter(id=5)` means and writes the text again each time, while only the values change. Here
-each step is kept by the shape of what it is given: a filter, a whole query, `get`, `first`, an `INSERT`. The values
-are then put in their places by the classes of Django, which check and convert them.
+What Django does: a query goes through the same steps each time. `Query.add_q` finds what `filter(author__name="a")`
+means, `SQLCompiler.as_sql` writes the text, `QuerySet.get` and `first` copy the query a few times before both.
 
-A part tells what goes in the shape with `_shaped`. A query with any other part is Django's.
+Why we change it: only the values are new from one request to the next. On our machine a filter took 121 microseconds to
+become a text, and `get` 75 before it reached the database. Ours take 16 and 29.
+
+How: the shape is all that the text depends on: tables, joins, columns, comparisons, the types of the values. What a step
+gives is kept by the shape of what it is given. The values never are. For the next ones:
+
+- Django's own `build_lookup` makes each condition again, and its `process_rhs` checks and converts the value. When it
+  makes another kind of condition of it (`None` gives `IS NULL`), the shape is another one too;
+- the place of each parameter was noted while Django wrote the text the first time: see `_tracked`.
+
+A part of a query says what goes in the shape with `_shaped`. A query with any part that has not done so is Django's
+from end to end: an expression, a subquery, a comparison of a package, a class of querysets with its own `filter`...
+
+What it costs: a shape that was never seen takes about a third longer than with Django alone. What is kept takes up to
+about 16 MB for each process, then what was not used for the longest time leaves. All of it is forgotten when a model or
+a comparison is registered.
 """
 
 import datetime
@@ -16,7 +29,6 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext, suppress
 from functools import wraps
 from operator import attrgetter, is_
-from threading import Lock
 from types import NoneType
 from typing import Any, NamedTuple
 
@@ -33,6 +45,9 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.subqueries import InsertQuery
 from django.db.models.sql.where import AND, WhereNode
 
+from ..._keeping import UpToSize, with_its_class
+from ..own import is_own_class, keeps, replace
+
 _compiler: Any = SQLCompiler
 _inserter: Any = SQLInsertCompiler
 _query: Any = Query
@@ -43,19 +58,19 @@ _django_filter: Any = _query.add_q
 _django_get: Any = _queryset.get
 _django_first: Any = _queryset.first
 
-#: The oldest one leaves.
-MOST = 2000
-
 #: By shape, what was prepared, or None for what is left to Django.
-_prepared: dict[Any, Any] = {}
-_preparing = Lock()
+_prepared = UpToSize(16_000_000)
+
+
+def _size(part: Any) -> int:
+    """About the bytes of a shape: those of its texts, and what Python takes for each thing."""
+    if type(part) is str:
+        return 50 + len(part)
+    return 50 + sum(map(_size, part)) if type(part) is tuple else 40
 
 
 def _keep(key: Any, new: Any) -> None:
-    with _preparing:
-        if len(_prepared) >= MOST:
-            del _prepared[next(iter(_prepared))]
-        _prepared[key] = new
+    _prepared.keep(key, new, 2000 + _size(key) + _size(getattr(new, "sql", "")))
 
 
 class _Other(Exception):
@@ -82,7 +97,8 @@ class _Reader:
     def __init__(self, compiler: Any) -> None:
         self.compiler = compiler
         self.params: list[Any] = []
-        self.booleans: list[int] = []
+        #: where the parameters of each comparison begin, by the `id` of the comparison
+        self.places: dict[int, int] = {}
         #: the shape has their `id`, which nothing else must get
         self.kept: list[Any] = []
 
@@ -94,11 +110,6 @@ class _Reader:
     def id(self, value: Any) -> int:
         self.kept.append(value)
         return id(value)
-
-    def all_params(self, has_booleans: bool) -> tuple[Any, ...]:
-        if has_booleans or not self.booleans:
-            return tuple(self.params)
-        return tuple([value for place, value in enumerate(self.params) if place not in self.booleans])
 
 
 @_shaped(Col)
@@ -142,9 +153,11 @@ def _comparison(reader: _Reader, node: Any) -> Any:
     if node.bilateral_transforms or hasattr(node.rhs, "as_sql") or type(node.lhs) is not Col:
         raise _Other
     sql, params = node.process_rhs(reader.compiler, reader.compiler.connection)
+    if id(node) in reader.places:
+        raise _Other  # one comparison that is there twice: two others may have this shape, with two values
+    reader.places[id(node)] = len(reader.params)
     if type(node.rhs) is bool:
-        reader.booleans.append(len(reader.params))
-        sql = sql, node.rhs
+        sql = sql, node.rhs  # `WHERE active` for `active=True`
     elif type(sql) is not str:
         sql = tuple(sql)
     reader.params.extend(params)
@@ -155,7 +168,7 @@ def _comparison(reader: _Reader, node: Any) -> Any:
 def _is_null(reader: _Reader, node: Any) -> Any:
     if node.bilateral_transforms or type(node.lhs) is not Col:
         raise _Other
-    return type(node), _column(reader, node.lhs), node.rhs
+    return type(node), _column(reader, node.lhs), type(node.rhs), node.rhs  # `1 == True`, which Django refuses
 
 
 #: What the shape of a query says, or what has no effect on its text.
@@ -183,7 +196,7 @@ def _whole(reader: _Reader, query: Any) -> Any:
     selected, annotations = getattr(query, "selected", None), query.annotations
     mask = query.annotation_select_mask
     return (
-        reader.id(query.model),
+        (reader.id(query.model), query.get_meta().db_table),
         (query.is_sliced, query.distinct, query.distinct_fields, query.max_depth),
         (query.default_cols, query.default_ordering, query.standard_ordering, query.alias_cols, query.alias_prefix),
         _tables(reader, query),
@@ -260,31 +273,63 @@ def _value(value: Any) -> Any:
     raise _Other
 
 
-def _asked(asked: Any, values: list[Any]) -> Any:
-    """The shape, once the values are in the list."""
-    names = []
-    for child in asked.children:
+def _asked(children: Iterable[Any], values: list[Any]) -> Any:
+    """The shape of conditions, once their values are in the list."""
+    names = list[Any]()
+    for child in children:
         if type(child) is tuple:
             name, value = child
             names.append((name, _value(value)))
             values.append(value)
         elif type(child) is Q:
-            names.append(_asked(child, values))
+            names.append((child.connector, child.negated, _asked(child.children, values)))
         else:
             raise _Other
-    return asked.connector, asked.negated, tuple(names)
+    return tuple(names)
+
+
+class _Condition(NamedTuple):
+    """A condition without its value, which Django's own function puts back."""
+
+    name: str
+    lhs: Any
+    kind: type
+
+    def of(self, value: Any) -> Any:
+        """
+        The condition on another value, as `Query.build_lookup` makes it.
+
+        That is where Django decides what a value means: `None` gives `IS NULL`, or an error. When it makes something
+        else of this value than of the first one, the query has another shape, and Django makes all of it.
+        """
+        # Django reads the items of a list, for what it is not here: it gets a copy
+        made = _build(None, [self.name], self.lhs, value.copy() if type(value) is list else value)
+        if type(made) is not self.kind:
+            raise _Other
+        return made
+
+
+_build: Any = _query.build_lookup
+
+
+def _condition(leaf: Any) -> _Condition:
+    if type(leaf) not in _SHAPES or type(leaf.lhs) is not Col:
+        raise _Other
+    return _Condition(leaf.lookup_name, leaf.lhs, type(leaf))
+
+
+def _without_values(node: Any) -> Any:
+    """The same conditions, without what was asked the first time: it may be private."""
+    if type(node) is not WhereNode:
+        return _condition(node)
+    return node.connector, node.negated, [*map(_without_values, node.children)]
 
 
 def _again(node: Any, values: Iterator[Any]) -> Any:
-    """The same conditions with other values, which Django's classes check and convert."""
-    if type(node) is not WhereNode:
-        return _with(node, next(values))
-    return WhereNode([_again(child, values) for child in node.children], node.connector, node.negated)
-
-
-def _with(leaf: Any, value: Any) -> Any:
-    # Django reads the items of a list, for what it is not here: it gets a copy
-    return type(leaf)(leaf.lhs, value.copy() if type(value) is list else value)
+    if type(node) is _Condition:
+        return node.of(next(values))
+    connector, negated, children = node
+    return WhereNode([_again(child, values) for child in children], connector, negated)
 
 
 def _leaves(node: Any) -> list[Any]:
@@ -295,13 +340,12 @@ def _is_same(one: Any, other: Any) -> bool:
     return vars(one).keys() == vars(other).keys() and type(one.rhs) is type(other.rhs) and bool(one.rhs == other.rhs)
 
 
-def _are_places(leaves: list[Any], values: list[Any]) -> bool:
-    """Whether each condition is what its value makes, in their order."""
-    return (
-        len(leaves) == len(values)
-        and all(type(leaf) in _SHAPES and type(leaf.lhs) is Col for leaf in leaves)
-        and all(map(_is_same, leaves, map(_with, leaves, values)))
-    )
+def _conditions(leaves: list[Any], values: list[Any]) -> list[_Condition]:
+    """What Django made of the values, one condition for each: it keeps their order."""
+    found = [*map(_condition, leaves)]
+    if len(found) != len(values) or not all(map(_is_same, leaves, map(_Condition.of, found, values))):
+        raise _Other
+    return found
 
 
 def _are_apart(leaves: list[Any]) -> bool:
@@ -321,7 +365,7 @@ class _Filter(NamedTuple):
     tables: dict[str, list[str]]
     used: set[str]
     others: dict[str, Any]
-    #: what is added to the conditions of the query
+    #: what is added to the conditions of the query, without its values
     clause: Any
     kept: list[Any]
 
@@ -350,10 +394,16 @@ def _filter_shape(reader: _Reader, query: Any, asked: Any, values: list[Any]) ->
     ):
         raise _Other
     tables = _tables(reader, query), _names(query), query.alias_prefix, query.alias_cols
-    return reader.id(query.model), query.model._meta.db_table, tables, _asked(asked, values)
+    return reader.id(query.model), query.model._meta.db_table, tables, _asked([asked], values)
 
 
 def _add_q(self: Any, q_object: Any, reuse_all: bool = False) -> Any:
+    """
+    In place of `Query.add_q`, which `filter` and `exclude` call.
+
+    Django looks up each name (`author__name`), adds the tables it needs and makes a condition for each value. Ours
+    does it once by shape. Later it adds the same tables, and has `build_lookup` make the conditions of the new values.
+    """
     reader, values = _Reader(None), list[Any]()
     try:
         key = "filter", reuse_all, _filter_shape(reader, self, q_object, values)
@@ -385,7 +435,11 @@ def _filter(query: Any, before: dict[str, Any], clause: Any, values: list[Any], 
     if type(clause) is not WhereNode or any(after[name] is not before.get(name) for name in after.keys() - _CHANGED):
         return None
     leaves = _leaves(clause)
-    if not (_are_places(leaves, values) and _are_apart(leaves)):
+    try:
+        _conditions(leaves, values)
+    except Exception:  # noqa: BLE001 - this value means something else to Django, which has just used it
+        return None
+    if not _are_apart(leaves):
         return None
     return _Filter(
         {**query.alias_map},
@@ -393,7 +447,7 @@ def _filter(query: Any, before: dict[str, Any], clause: Any, values: list[Any], 
         {name: [*aliases] for name, aliases in query.table_map.items()},
         {*query.used_aliases},
         {name: after[name] for name in ("base_table", "_lookup_joins") if name in after},
-        clause.clone(),
+        _without_values(clause),
         kept,
     )
 
@@ -408,8 +462,8 @@ class _Text(NamedTuple):
     #: without `LIMIT 20 OFFSET 40`, which is not a value for a database: it chooses how to read with it
     sql: str
     made: dict[str, Any]
-    #: `WHERE active` has no parameter for the `True` of `active=True`
-    has_booleans: bool
+    #: the place of each of its parameters among those that the shape was read with; None when they are the same
+    places: tuple[int, ...] | None
     #: the tables that Django adds to the query while it writes: those of the order, of `select_related`...
     tables: dict[str, Any]
     has_base: bool
@@ -432,7 +486,46 @@ def _fill(compiler: Any, text: _Text) -> None:
     compiler.where, compiler.having, compiler.qualify = compiler.query.where, None, None
 
 
+class _Placed(NamedTuple):
+    """A parameter on its way through Django's code, with where it comes from."""
+
+    place: int
+    value: Any
+
+
+def _tracked(compiler: Any, reader: _Reader) -> tuple[str, tuple[Any, ...], tuple[int, ...] | None]:
+    """
+    What Django writes, and the place of each parameter in `reader.params`: None if one comes from somewhere else.
+
+    Every part of a query is written by `compiler.compile`. Here it also says which comparison each parameter is from,
+    and Django carries that to the end. So nothing is guessed from the values, which may be equal by accident.
+    """
+    usual = compiler.compile
+
+    def compiling(node: Any) -> Any:
+        sql, params = usual(node)
+        start = reader.places.get(id(node))
+        if start is None or not _same(params, reader.params[start : start + len(params)]):
+            return sql, params
+        return sql, [_Placed(start + place, value) for place, value in enumerate(params)]
+
+    compiler.compile = compiling
+    try:
+        sql, params = _django_text(compiler)
+    finally:
+        del compiler.compile
+    is_known = all(type(one) is _Placed for one in params)
+    values = tuple([one.value if type(one) is _Placed else one for one in params])
+    return sql, values, tuple([one.place for one in params]) if is_known else None
+
+
 def _write(self: Any, with_limits: bool = True, with_col_aliases: bool = False) -> Any:
+    """
+    In place of `SQLCompiler.as_sql`, which writes the text of a query and lists its parameters.
+
+    Django writes it again for each query. Ours asks each condition for its parameters, as Django does, which also gives
+    the shape. A known shape has its text; `LIMIT` and `OFFSET` are added at the end.
+    """
     if not with_limits or with_col_aliases:
         return _django_text(self, with_limits, with_col_aliases)
     reader = _Reader(self)
@@ -446,29 +539,31 @@ def _write(self: Any, with_limits: bool = True, with_col_aliases: bool = False) 
     if found is not ...:
         _fill(self, found)
         _add_tables(self.query, found)
-        return found.sql + _limits(self), reader.all_params(found.has_booleans)
+        return found.sql + _limits(self), _placed(reader, found)
     before = {*self.query.alias_map}
-    sql, params = _django_text(self)
-    _keep(key, _text(self, sql, params, reader, before))
+    sql, params, places = _tracked(self, reader)
+    _keep(key, _text(self, sql, places, reader, before))
     return sql, params
 
 
-def _text(compiler: Any, sql: str, params: Any, reader: _Reader, before: set[str]) -> _Text | None:
+def _placed(reader: _Reader, text: _Text) -> tuple[Any, ...]:
+    params = reader.params
+    return tuple(params if text.places is None else [params[place] for place in text.places])
+
+
+def _text(compiler: Any, sql: str, places: tuple[int, ...] | None, reader: _Reader, before: set[str]) -> _Text | None:
     """What to keep of a text that Django has just written."""
     query, limits = compiler.query, _limits(compiler)
-    if not sql.endswith(limits):
+    if places is None or not sql.endswith(limits):
         return None
-    for has_booleans in (True, False):
-        if _same(params, reader.all_params(has_booleans)):
-            return _Text(
-                sql.removesuffix(limits),
-                {name: getattr(compiler, name) for name in _MADE},
-                has_booleans,
-                {alias: table for alias, table in query.alias_map.items() if alias not in before},
-                "base_table" in vars(query),
-                reader.kept,
-            )
-    return None
+    return _Text(
+        sql.removesuffix(limits),
+        {name: getattr(compiler, name) for name in _MADE},
+        None if places == (*range(len(reader.params)),) else places,
+        {alias: table for alias, table in query.alias_map.items() if alias not in before},
+        "base_table" in vars(query),
+        reader.kept,
+    )
 
 
 def _add_tables(query: Any, text: _Text) -> None:
@@ -490,11 +585,12 @@ def _same(one: Any, other: Any) -> bool:
 
 
 class _Made(NamedTuple):
+    #: without its conditions, whose values may be private
     query: Any
     text: _Text
     sql: str
     #: the conditions that are added, and their shapes
-    leaves: list[Any]
+    conditions: list[_Condition]
     shapes: list[Any]
 
 
@@ -511,24 +607,24 @@ class _Ready:
         return getattr(self.query, name)
 
 
-#: What a class of querysets has of its own may do anything.
-_USUAL = (
-    *("filter", "_filter_or_exclude", "_filter_or_exclude_inplace", "order_by", "ordered", "query", "db"),
-    *("_fetch_all", "_clone", "_chain", "__getitem__", "__iter__", "__len__"),
+#: What `get`, `first` and a prefetch never use.
+_WRITING = (
+    *("create", "acreate", "update", "aupdate", "delete", "adelete", "_raw_delete", "_update", "_insert"),
+    *("get_or_create", "aget_or_create", "update_or_create", "aupdate_or_create"),
+    *("bulk_create", "abulk_create", "bulk_update", "abulk_update", "_batched_insert"),
 )
-_usual: dict[type, bool] = {}
 
 
-def _is_usual(kind: Any) -> bool:
-    if (found := _usual.get(kind)) is None:
-        found = _usual[kind] = all(getattr(kind, name) is getattr(QuerySet, name) for name in _USUAL)
-    return found
+@with_its_class
+def is_usual(kind: Any) -> bool:
+    """Whether a class of querysets reads as Django's: its own methods, if it has any, are new names or only write."""
+    return keeps(kind, QuerySet, *_WRITING)
 
 
-def _read(self: Any, method: Any, asked: Any) -> list[Any] | None:
+def _read(self: Any, method: Any, args: tuple[Any, ...], named: dict[str, Any]) -> list[Any] | None:
     """The objects that `get` or `first` reads; None when it is for Django."""
     state, values = vars(self), list[Any]()
-    if state["_result_cache"] is not None or state["_sticky_filter"] or not _is_usual(type(self)):
+    if state["_result_cache"] is not None or state["_sticky_filter"] or not is_usual(type(self)):
         return None
     try:
         query, db = self.query, self.db
@@ -536,33 +632,37 @@ def _read(self: Any, method: Any, asked: Any) -> list[Any] | None:
         if query.is_sliced or where.connector != AND or where.negated:
             return None
         compiler = query.get_compiler(using=db)
+        if not is_own_class(type(compiler)):  # its text is written here
+            return None
         # as when it runs: a compiler can write otherwise what is only for its driver
         with getattr(compiler, "compiling", nullcontext)():
             reader = _Reader(compiler)
-            key = method, _database(reader), reader.shape(query), _names(query), _asked(asked, values)
+            asked = _asked([*args, *sorted(named.items())], values)  # the order of `Q`
+            key = method, _database(reader), reader.shape(query), _names(query), asked
             found = _prepared.get(key, ...)
             if found is ...:
-                found = _make(_query_of(self, method, asked), db, reader, len(where.children), values)
+                found = _make(_query_of(self, method, args, named), db, reader, len(where.children), values)
                 _keep(key, found)
                 if not found:
                     return None
-            elif not found or [*map(reader.shape, map(_with, found.leaves, values))] != found.shapes:
+            elif not found or [*map(reader.shape, map(_Condition.of, found.conditions, values))] != found.shapes:
                 return None
     except Exception:  # noqa: BLE001 - Django meets it again if it is an error
         return None
     compiler.query = found.query
     _fill(compiler, found.text)
-    written = found.sql, reader.all_params(found.text.has_booleans)
+    written = found.sql, _placed(reader, found.text)
     compiler.as_sql = lambda *_, **__: written
     clone: Any = object.__new__(type(self))
-    vars(clone).update(state, _query=_Ready(found.query, compiler))
+    # the database is chosen once: a router may give another one each time
+    vars(clone).update(state, _db=db, _query=_Ready(found.query, compiler))
     clone._fetch_all()
     objects: list[Any] = clone._result_cache
     return objects
 
 
-def _query_of(self: Any, method: Any, asked: Any) -> Any:
-    """The query that Django makes for a method, which finds nothing instead of reading it."""
+def _query_of(self: Any, method: Any, args: tuple[Any, ...], named: dict[str, Any]) -> Any:
+    """The query that Django makes for a method and what it is given, which finds nothing instead of reading it."""
     clone, seen = self._chain(), list[Any]()
 
     def read(queryset: Any, *_: Any, **__: Any) -> list[Any]:
@@ -571,24 +671,34 @@ def _query_of(self: Any, method: Any, asked: Any) -> Any:
 
     clone._iterable_class = read
     with suppress(self.model.DoesNotExist):
-        method(clone, *([asked] if asked else []))
+        method(clone, *args, **named)
     return seen[0]
 
 
 def _make(query: Any, db: str, reader: _Reader, before: int, values: list[Any]) -> _Made | None:
     leaves = _leaves(WhereNode(query.where.children[before:], AND))
-    if type(query) is not _query or not (_are_places(leaves, values) and _are_apart(_leaves(query.where))):
+    if type(query) is not _query or not _are_apart(_leaves(query.where)):
+        return None
+    try:
+        conditions = _conditions(leaves, values)
+    except _Other:
         return None
     shapes = [*map(reader.shape, leaves)]
     compiler = query.get_compiler(using=db)
-    sql, params = _django_text(compiler)
-    text = _text(compiler, sql, params, reader, set())
-    return text and _Made(query, text, sql, leaves, shapes)
+    sql, _, places = _tracked(compiler, reader)
+    text = _text(compiler, sql, places, reader, set())
+    query.where = WhereNode()
+    return text and _Made(query, text, sql, conditions, shapes)
 
 
 @wraps(_django_get)
 def _get(self: Any, *args: Any, **values: Any) -> Any:
-    found = _read(self, _django_get, Q(*args, **values)) if args or values else None
+    """
+    In place of `QuerySet.get`, which copies the query twice, adds the conditions and a limit, then writes the text.
+
+    Ours has the text at once from the query, the names and the kinds of values. The errors are those of Django.
+    """
+    found = _read(self, _django_get, args, values) if args or values else None
     if found is None:
         return _django_get(self, *args, **values)
     if len(found) == 1:
@@ -602,7 +712,8 @@ def _get(self: Any, *args: Any, **values: Any) -> Any:
 
 @wraps(_django_first)
 def _first(self: Any) -> Any:
-    found = _read(self, _django_first, Q())
+    """In place of `QuerySet.first`, which copies the query three times, to order it and to limit it. As for `get`."""
+    found = _read(self, _django_first, (), {})
     return _django_first(self) if found is None else next(iter(found), None)
 
 
@@ -694,6 +805,13 @@ def _insert_shape(compiler: Any, kept: list[Any]) -> Any:
 
 
 def _insert(self: Any) -> Any:
+    """
+    In place of `SQLInsertCompiler.as_sql`, which `save`, `create` and `bulk_create` call.
+
+    Django writes the text of an `INSERT` each time and calls several methods of the field for each value. Ours keeps the
+    text by model and fields. The methods of a field are only skipped when they are those of Django and are known to
+    give back a value of that type: a field with code of its own is asked for each value.
+    """
     kept: list[Any] = []
     key = _insert_shape(self, kept)
     found = _prepared.get(key, ...) if key else None
@@ -779,18 +897,17 @@ def _forgetting(change: Any) -> Any:
         try:
             return change(*args, **options)
         finally:
-            with _preparing:
-                _prepared.clear()
+            _prepared.clear()
 
     return changed
 
 
 def apply() -> None:
-    _compiler.as_sql = _write
-    _inserter.as_sql = _insert
-    _query.add_q = _add_q
-    _queryset.get = _get
-    _queryset.first = _first
+    replace(_compiler, "as_sql", _write)
+    replace(_inserter, "as_sql", _insert)
+    replace(_query, "add_q", _add_q)
+    replace(_queryset, "get", _get)
+    replace(_queryset, "first", _first)
     options: Any = Options
     options._expire_cache = _forgetting(options._expire_cache)
     registry: Any = RegisterLookupMixin

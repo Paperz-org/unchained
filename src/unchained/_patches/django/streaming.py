@@ -1,7 +1,20 @@
 """
 What a sync iterator gives is sent as it comes, files included.
 
-Django reads it to the end first, then sends all of it: a stream does not stream, and a file is whole in memory.
+Django (5.2 to 6.1): `StreamingHttpResponse.__aiter__` makes a list of a sync iterator in a thread, then sends it.
+
+Why change it: a stream does not stream, one without an end never answers, and a file is whole in memory.
+
+How: the iterator is read in the thread of the request, for a few milliseconds each time, and each part is sent once it
+is read. It waits when 1 MB was not sent yet, so a slow client does not fill the memory.
+
+What it changes, as in any server that streams:
+
+- What the iterator reads from stays open until the client has it all: a file, or the cursor and the connection of a
+  query. Slow clients can then hold all the connections of a pool. Read the rows first when they are few.
+- An error comes after the headers and the first parts were sent.
+- When the client leaves, the part that is being made is waited for, so that the iterator can be closed.
+- 200 000 parts of a few bytes take 70 milliseconds, against 40 when they are read at once.
 """
 
 import asyncio
@@ -13,6 +26,8 @@ from typing import Any
 
 from asgiref.sync import sync_to_async
 from django.http.response import StreamingHttpResponse
+
+from ..own import replace
 
 #: Going to the thread costs more than most parts, so it stays there for a few milliseconds...
 _SECONDS = 0.005
@@ -76,10 +91,14 @@ _django: Any = StreamingHttpResponse.__aiter__
 
 
 def _aiter(self: Any) -> AsyncIterator[bytes]:
+    """
+    `StreamingHttpResponse.__aiter__`, which reads a sync iterator to its end before it gives the first part.
+
+    Here a sync iterator is read while it is sent, see the module. An async one is left to Django.
+    """
     content = self.streaming_content
     return _django(self) if hasattr(content, "__aiter__") else aiter(_Reader(content))
 
 
 def apply() -> None:
-    streaming: Any = StreamingHttpResponse
-    streaming.__aiter__ = _aiter
+    replace(StreamingHttpResponse, "__aiter__", _aiter)

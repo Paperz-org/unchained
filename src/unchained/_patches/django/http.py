@@ -1,150 +1,125 @@
 """
-Headers, charsets and hosts: the few texts that come with each request, worked out once.
+Headers, charsets and hosts: the few texts that come with each request, read with less work.
 
-A header of a response is checked once with its name, and keeps its bytes. The names that clients send become those of
-`META` once. Django does all of it again for each header of each request.
+Django (5.2 to 6.1) goes through several functions for each header of a request and of an answer, and searches the same
+content types and hosts with regular expressions again. Each function below says which one it replaces.
+
+Why change it: each takes under a microsecond, but there are ten to thirty of them in a request.
+
+How: what is usual, such as a header in plain ASCII, is seen at once and needs nothing else. What needs a search or a
+conversion, for texts that come again, is kept with `of_texts`: it limits both their number and their size, as clients
+choose them. Django's own functions do all the rest.
+
+What it changes: the last hosts, content types and names of headers stay in memory after their request.
 """
 
-from functools import cache, lru_cache
-from types import SimpleNamespace
+from collections import Counter
 from typing import Any
 
-from django.core.handlers import asgi
 from django.core.handlers.asgi import ASGIHandler, ASGIRequest
-from django.http import HttpResponse, QueryDict
 from django.http import request as django_request
 from django.http import response as django_response
 from django.http.response import HttpResponseBase, ResponseHeaders
-from django.utils.datastructures import MultiValueDict
 
-_set: Any = ResponseHeaders.__setitem__
+from ..._keeping import of_texts
+from ..own import Unchanged, replace
 
-
-@lru_cache(1024)
-def _checked(name: str, value: str) -> tuple[str, tuple[str, str]]:
-    """What a header is kept as: its name in lower case, then both as they are sent."""
-    headers: Any = ResponseHeaders({})
-    _set(headers, name, value)
-    [kept] = headers._store.items()
-    return kept  # type: ignore[no-any-return]
-
-
-def _set_header(self: Any, name: Any, value: Any) -> None:
-    if type(name) is str and type(value) is str and len(name) + len(value) < 200:
-        key, self._store[key] = _checked(name, value)
-    else:
-        _set(self, name, value)
-
-
-def _has_header(self: Any, name: Any) -> bool:
-    """`Mapping` tries to read it, and makes an error of each that is missing."""
-    return name.lower() in self._store
-
-
-def _get_header(self: Any, name: Any, default: Any = None) -> Any:
-    found = self._store.get(name.lower())
-    return default if found is None else found[1]
-
-
-@lru_cache(1024)
-def _encoded(name: str, value: str) -> tuple[bytes, bytes]:
-    return name.encode("ascii"), value.encode("latin1")
-
-
-@cache
-def _is_usual(handler: Any, response: Any) -> bool:
-    """Whether a response is sent as Django does it."""
-    return (
-        issubclass(response, HttpResponse)
-        and response.items is HttpResponseBase.items
-        and handler.chunk_bytes.__func__ is vars(ASGIHandler)["chunk_bytes"].__func__
-    )
-
-
+_convert: Any = ResponseHeaders._convert_to_charset
 _send: Any = ASGIHandler.send_response
+_request: Any = ASGIRequest.__init__
+
+_answers = Unchanged(HttpResponseBase, "items")
+_headers = Unchanged(ResponseHeaders, "items", "__iter__", "__getitem__", libraries=("collections",))
+
+
+def _converted(self: Any, value: Any, charset: Any, mime_encode: Any = False) -> Any:
+    """
+    `ResponseHeaders._convert_to_charset`, which encodes a name or a value to check it, then looks for new lines.
+
+    An answer has about ten headers, nearly all in plain ASCII. Here a text that is printable ASCII is known to be
+    right without that: it has no new line, and is the same in all the charsets of headers.
+    """
+    if type(value) is str and value.isascii() and value.isprintable():
+        return value
+    return _convert(self, value, charset, mime_encode)
 
 
 async def _send_response(self: Any, response: Any, send: Any) -> None:
-    """An answer that is not cut in pieces takes two messages, made from the headers as they are kept."""
-    usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
+    """
+    `ASGIHandler.send_response`, which finds each header by its name again, and looks at the type of each.
+
+    Here the headers are read where they are kept, already checked. Django sends the streams, the answers with cookies,
+    and those whose class or headers do it their own way.
+    """
     headers: Any = response.headers
-    if (
-        not usual(type(self), type(response))
-        or type(headers) is not ResponseHeaders
-        or response.streaming
-        or len(content := response.content) > self.chunk_size
-    ):
+    if response.streaming or response.cookies or not (_answers.of(response) and _headers.of(headers)):
         await _send(self, response, send)
         return
-    found = [_encoded(*pair) if len(pair[1]) < 200 else _encoded.__wrapped__(*pair) for pair in headers._store.values()]
-    for cookie in response.cookies.values():
-        found.append((b"Set-Cookie", cookie.output(header="").encode("ascii").strip()))
+    found = [(name.encode("ascii"), value.encode("latin1")) for name, value in headers._store.values()]
     await send({"type": "http.response.start", "status": response.status_code, "headers": found})
-    await send({"type": "http.response.body", "body": content, "more_body": False})
+    for piece, is_last in self.chunk_bytes(response.content):
+        await send({"type": "http.response.body", "body": piece, "more_body": not is_last})
 
 
-@lru_cache(1024)
-def _place(name: bytes) -> str | None:
-    """Where `META` has a header, or None where Django does more than to copy it."""
-    text = name.decode("latin1")
-    if "_" in text or text.lower() == "cookie":
-        return None
-    place = text.upper().replace("-", "_")
-    return place if text in ("content-length", "content-type") else f"HTTP_{place}"
+#: Django reads them itself, or has its own way to join them
+_RULED = {"content-length", "content-type", "cookie"}
 
 
-_request: Any = ASGIRequest.__init__
+@of_texts(256, 1000)
+def _places(*names: bytes) -> list[str | None]:
+    """Where `META` has each header, or None where Django does more than to copy it."""
+    texts = [name.decode("latin1") for name in names]
+    places = [f"HTTP_{text.upper().replace('-', '_')}" for text in texts]
+    times = Counter(places)
+    return [
+        None if "_" in text or text.lower() in _RULED or times[place] > 1 else place
+        for text, place in zip(texts, places, strict=True)
+    ]
 
 
 def _made(self: Any, scope: Any, body_file: Any) -> None:
-    """Django's, given only the headers that it does not just copy: cookies, and what is sent twice."""
-    found: dict[str, str] = {}
-    left = []
-    for header in scope.get("headers", ()):
-        name, value = header
-        place = _place(name) if len(name) < 100 else None
-        if place is None:
-            left.append(header)
-        elif place in found:
-            return _request(self, scope, body_file)  # type: ignore[no-any-return]
+    """
+    `ASGIRequest.__init__`, which decodes and rewrites the name of each header, then joins those sent twice.
+
+    Clients send the same names each time. Here the names of a request are rewritten together, once, and the values
+    are copied. Django makes the rest of the request, with the headers it has a rule for and those sent twice.
+
+    These come first in `request.META` and `request.headers`, before those that are copied.
+    """
+    headers = [*scope.get("headers", ())]  # ASGI allows any iterable, even one that is read once
+    copied, others = {}, []
+    for place, header in zip(_places(*[name for name, _ in headers]), headers, strict=True):
+        if place:
+            copied[place] = header[1].decode("latin1")
         else:
-            found[place] = value.decode("latin1")
-    _request(self, {**scope, "headers": left}, body_file)
+            others.append(header)
+    _request(self, {**scope, "headers": others}, body_file)
     self.scope = scope
-    self.META.update(found)
-    if "CONTENT_TYPE" in found:
-        self._set_content_type_params(self.META)
-    return None
+    self.META.update(copied)
 
 
-_appendlist: Any = QueryDict.appendlist
+class _Charsets:
+    """
+    The regular expression that finds the charset in a content type, `_charset_from_content_type_re`.
 
+    `HttpResponse.charset` searches it each time it is asked. Here each content type is searched once. The rest of the
+    regular expression is Django's.
+    """
 
-def _append(self: Any, key: Any, value: Any) -> None:
-    """Django's, without what it does for bytes and for classes that change its other methods."""
-    if type(key) is str and type(value) is str and type(self) is QueryDict and self._mutable:
-        lists: Any = MultiValueDict
-        if key in self:
-            lists._getlist(self, key).append(value)
-        else:
-            lists.setlist(self, key, [value])
-    else:
-        _appendlist(self, key, value)
+    def __init__(self, django: Any) -> None:
+        self.django = django
+        self.search = of_texts()(lambda content_type: django.search(content_type))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.django, name)
 
 
 def apply() -> None:
-    headers: Any = ResponseHeaders
-    headers.__setitem__, headers.__contains__, headers.get = _set_header, _has_header, _get_header
-    handler: Any = asgi.ASGIHandler
-    handler.send_response = _send_response
-    request: Any = asgi.ASGIRequest
-    request.__init__ = _made
-    # Django searches the charset of a response in its content type each time it is asked
-    responses: Any = django_response
-    responses._charset_from_content_type_re = SimpleNamespace(
-        search=lru_cache(256)(responses._charset_from_content_type_re.search)
-    )
+    replace(ResponseHeaders, "_convert_to_charset", _converted)
+    replace(ASGIHandler, "send_response", _send_response)
+    replace(ASGIRequest, "__init__", _made)
+    # it reads a host with a regular expression, for each request that checks it
     hosts: Any = django_request
-    hosts.split_domain_port = lru_cache(256)(hosts.split_domain_port)
-    query: Any = QueryDict
-    query.appendlist = _append
+    replace(hosts, "split_domain_port", of_texts()(hosts.split_domain_port))
+    responses: Any = django_response
+    responses._charset_from_content_type_re = _Charsets(responses._charset_from_content_type_re)

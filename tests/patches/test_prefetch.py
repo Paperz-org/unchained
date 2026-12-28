@@ -4,6 +4,7 @@ import copy
 import pickle
 import threading
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 from uuid import uuid4
 
@@ -274,3 +275,49 @@ def test_a_relation_with_several_columns_is_left_to_django() -> None:
 
     assert prefetch_patch._once(convert, Manager()) is convert
     assert prefetch_patch._once(convert, object()) is convert
+
+
+TENANT: ContextVar[int] = ContextVar("tenant")
+
+
+class OfTenant(models.Manager[Any]):
+    def get_queryset(self) -> Any:
+        return super().get_queryset().filter(tenant=TENANT.get())
+
+
+class OfTenantLater(models.QuerySet[Any]):
+    def _chain(self) -> Any:
+        found: Any = super()._chain()  # type: ignore[misc]
+        found.tenant = TENANT.get()
+        return found
+
+
+@isolate_apps("tests.shelf")
+@pytest.mark.parametrize("manager", [OfTenant, OfTenantLater.as_manager, models.Manager.from_queryset(OfTenantLater)])
+def test_the_code_of_a_manager_runs_when_it_is_asked(manager: Any) -> None:
+    """Later is another moment: the current customer is another one, or none."""
+
+    class Room(models.Model):
+        class Meta:
+            app_label = "shelf"
+
+    class Seat(models.Model):
+        tenant = models.IntegerField()
+        room = models.ForeignKey(Room, models.CASCADE, related_name="seats")
+        objects = manager()
+
+        class Meta:
+            app_label = "shelf"
+
+    room: Any = Room(id=1)
+    room._prefetched_objects_cache = {}
+    seats = [Seat(id=1, room_id=1, tenant=1)]
+    token = TENANT.set(1)
+    try:
+        prefetcher = room.seats
+        found = seats, lambda seat: seat.room_id, lambda one: one.id, False, "seats", False
+        prefetcher.get_prefetch_querysets = lambda *_: found
+        prefetch_patch._prefetch([room], prefetcher, Prefetch("seats"), 0)
+    finally:
+        TENANT.reset(token)
+    assert [*room.seats.all()] == seats if manager is OfTenant else room._prefetched_objects_cache["seats"].tenant == 1

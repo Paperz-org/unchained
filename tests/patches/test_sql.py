@@ -12,14 +12,15 @@ from django.db.models.functions import Lower
 from django.test.utils import isolate_apps
 
 from tests.shelf.models import Author, Book, Tag
+from unchained._keeping import UpToSize
 from unchained._patches.django import queries as queries_patch
 
 pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture(autouse=True)
-def nothing_written(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
-    written: dict[Any, Any] = {}
+def nothing_written(monkeypatch: pytest.MonkeyPatch) -> Iterator[UpToSize]:
+    written = UpToSize(1_000_000)
     monkeypatch.setattr(queries_patch, "_prepared", written)
     yield written
 
@@ -171,12 +172,12 @@ def test_a_column_with_its_own_text() -> None:
         assert text(query) == text(query, queries_patch._django_text)
 
 
-def test_only_the_last_ones_are_kept(nothing_written: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(queries_patch, "MOST", 3)
-    for length in range(1, 9):
+def test_only_the_last_ones_are_kept(nothing_written: Any) -> None:
+    nothing_written.most = 60_000
+    for length in range(1000, 1009):
         query = User.objects.filter(id__in=[*range(length)])
         assert text(query) == text(query, queries_patch._django_text)
-    assert len(nothing_written) == 3
+    assert 1 <= len(nothing_written) <= 5 and nothing_written.size <= 60_000
 
 
 def test_objects(django_assert_num_queries: Any) -> None:

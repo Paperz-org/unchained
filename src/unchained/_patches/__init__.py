@@ -31,14 +31,11 @@ OPTIONAL = (
     Patch(
         "django.http",
         (
-            "django.http.response.ResponseHeaders.__setitem__",
-            "django.http.response.ResponseHeaders.__contains__",
-            "django.http.response.ResponseHeaders.get",
+            "django.http.response.ResponseHeaders._convert_to_charset",
             "django.core.handlers.asgi.ASGIHandler.send_response",
             "django.core.handlers.asgi.ASGIRequest.__init__",
             "django.http.response._charset_from_content_type_re",
             "django.http.request.split_domain_port",
-            "django.http.request.QueryDict.appendlist",
         ),
         "The same headers, charsets and hosts are worked out again for each request.",
     ),
@@ -69,7 +66,7 @@ OPTIONAL = (
             "django.db.models.sql.query.Query.add_q",
             "django.db.models.query.QuerySet.get",
             "django.db.models.query.QuerySet.first",
-            "django.db.models.options.Options._expire_cache",
+            "django.db.models.options.Options._expire_cache",  # a shape is forgotten when a model changes
             "django.db.models.query_utils.RegisterLookupMixin._clear_cached_class_lookups",
         ),
         "What a query means and its text are worked out again each time, while only its values change.",
@@ -81,7 +78,13 @@ OPTIONAL = (
     ),
     Patch(
         "django.models",
-        ("django.db.models.base.Model.from_db", "django.db.models.base.Model.__init__"),
+        (
+            "django.db.models.base.Model.from_db",
+            "django.db.models.base.Model.__init__",
+            "django.db.models.base.ModelBase.__setattr__",  # what is known of a model is forgotten when it changes
+            "django.db.models.base.ModelBase.__delattr__",
+            "django.db.models.options.Options._expire_cache",
+        ),
         "An object goes through all that `Model(...)` accepts, even with only the values of its columns.",
         recent=("django.db.models.base.ModelState.__del__",),
     ),

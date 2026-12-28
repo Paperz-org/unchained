@@ -1,11 +1,22 @@
 """
 A request that does not hold itself, so that it leaves the memory once it is answered.
 
-Django gives it a user, messages and upload handlers that have the request inside. All that it holds, its body
-included, then stays until the garbage collector comes: with many clients, that is most of the memory.
+Django (5.2 to 6.1): `AuthenticationMiddleware` gives `ASGIRequest` a user, `MessageMiddleware` gives it messages, and
+`HttpRequest.upload_handlers` its handlers. Each of them has the request inside.
+
+Why change it: Python cannot free what holds itself until its garbage collector comes. All that a request has, its
+body included, stays until then: with many clients, that is most of the memory.
+
+How: `Request`, which only the handler of unchained uses, makes the user and the messages when they are first read. The
+user forgets the request once it is known, and the request lets go of its upload handlers when it is closed, which
+Django does once the answer is sent.
+
+What it changes: `request.user` and `await request.auser()` give the same object, fetched once. `request.auser` is
+another function each time it is read, and `vars(request)` has no user before it is read. A request still waits for
+the garbage collector when its messages were read, when `request.user` was passed on but never looked at, or when the
+client left before the answer.
 """
 
-import weakref
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -17,12 +28,18 @@ from django.utils.functional import SimpleLazyObject
 
 
 class _Once(SimpleLazyObject):  # type: ignore[type-arg]
-    """Forgets how it was made once it is."""
+    """
+    `SimpleLazyObject`, which keeps the function that makes its object, and here the request with it.
+
+    Once the object is made, the function is replaced by one that gives it. There is always one to call, for a thread
+    that asked before the other had finished.
+    """
 
     def _setup(self) -> None:
         lazy: Any = super()
         lazy._setup()
-        vars(self)["_setupfunc"] = None
+        made = self._wrapped
+        vars(self)["_setupfunc"] = lambda: made
 
 
 class _Later:
@@ -40,9 +57,8 @@ class _Later:
         if self.name not in vars(request).get("_later", ()):
             raise AttributeError(f"{type(request).__name__!r} object has no attribute {self.name!r}")
         made = self.make(request)
-        if self.is_kept:
-            vars(request)[self.name] = made
-        return made
+        # two threads may come here at once: both get the first one that is kept
+        return vars(request).setdefault(self.name, made) if self.is_kept else made
 
 
 def _share(request: Any, name: str, other: str) -> None:
@@ -94,17 +110,19 @@ def _auser(request: Any) -> Any:
 
 
 class Request(ASGIRequest):
+    """The request of Django, with what its middleware gives made later: see the module."""
+
     user: Any = _Later(_user)
     auser: Any = _Later(_auser, is_kept=False)
     _messages: Any = _Later(lambda request: default_storage(request))
 
-    def parse_file_upload(self, META: Any, post_data: Any) -> Any:
-        try:
-            return super().parse_file_upload(META, post_data)
-        finally:
-            for handler in self.upload_handlers:
-                if handler.request is self:
-                    handler.request = weakref.proxy(self)
+    def close(self) -> None:
+        """
+        `HttpRequest.close`, which closes the files that were sent. The upload handlers are done too, and have the
+        request inside: here it lets go of them. They are not changed, as they may belong to the view.
+        """
+        super().close()
+        vars(self).pop("_upload_handlers", None)
 
 
 def gives(request: Any, *names: str) -> bool:

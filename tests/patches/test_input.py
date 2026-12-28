@@ -9,11 +9,10 @@ from decimal import Decimal
 from enum import Enum
 from inspect import Parameter, Signature
 from typing import Annotated, Any, ClassVar, Literal, cast
-from urllib.parse import parse_qsl
 from uuid import UUID
 
 import pytest
-from django.http import HttpRequest, QueryDict
+from django.http import HttpRequest
 from ninja.operation import Operation
 from ninja.params.models import BodyModel, HeaderModel, ParamModel
 from ninja.parser import Parser
@@ -23,7 +22,6 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator, m
 from tests.shelf.models import Author
 from unchained import API, Body, File, Form, Header, Path, Query, Router, Schema, UploadedFile
 from unchained._answers import schemas
-from unchained._patches.django import http as http_patch
 from unchained._patches.ninja import input as input_patch
 from unchained._patches.ninja.input import _resolve
 from unchained.testing import TestClient
@@ -521,24 +519,6 @@ def test_what_json_would_change_is_not_read_directly() -> None:
             return f"{name} {info.mode}"
 
     assert input_patch._body(Informed) is None
-
-
-def test_query_parameters_are_added_as_django_does() -> None:
-    class Own(QueryDict):
-        def setlistdefault(self, key: Any, default_list: Any = None) -> Any:
-            return super().setlistdefault(f"own {key}", default_list)
-
-    for kind, asked in ((QueryDict, "a=1&b=2&a=&c=%C3%A9"), (Own, "a=1"), (QueryDict, "")):
-        ours = kind(asked, mutable=True)
-        django = kind("", mutable=True)
-        for key, value in parse_qsl(asked, keep_blank_values=True):
-            http_patch._appendlist(django, key, value)
-        assert (type(ours), dict(ours.lists())) == (type(django), dict(django.lists()))
-    ours = QueryDict("a=1", mutable=True)
-    ours.appendlist(b"a", b"2")
-    assert ours.getlist("a") == ["1", "2"]
-    with pytest.raises(AttributeError, match="immutable"):
-        QueryDict("a=1").appendlist("a", "2")
 
 
 def test_parameters_that_are_not_sent() -> None:

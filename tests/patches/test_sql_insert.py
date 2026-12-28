@@ -23,14 +23,15 @@ from django.utils.safestring import SafeString
 from django.utils.translation import gettext_lazy
 
 from tests.shelf.models import Author, Book, Tag
+from unchained._keeping import UpToSize
 from unchained._patches.django import queries as queries_patch
 
 pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture(autouse=True)
-def inserted(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
-    found: dict[Any, Any] = {}
+def inserted(monkeypatch: pytest.MonkeyPatch) -> Iterator[UpToSize]:
+    found = UpToSize(1_000_000)
     monkeypatch.setattr(queries_patch, "_prepared", found)
     yield found
 
@@ -169,9 +170,9 @@ def test_a_default_of_the_database() -> None:
         same(Dated(id=1, name="a", **options))
 
 
-def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, inserted: Any) -> None:
-    monkeypatch.setattr(queries_patch, "MOST", 1)
+def test_what_is_not_used_leaves(inserted: Any) -> None:
     same(Tag(id=1, name="a"))
+    inserted.most = 1.5 * inserted.size
     same(Group(id=1, name="a"))
     assert [key[3] for key in inserted] == ["auth_group"]
 
@@ -423,4 +424,4 @@ def test_several_rows_for_postgresql(inserted: Any, postgresql: Any) -> None:
     }
     for names in ("ab", "cde", "f", "gh", ["i", Lower(Value("J"))], "kl"):
         same(*[Tag(name=name) for name in names], **options)
-    assert [(key[4], bool(kept)) for key, kept in inserted.items()] == [(True, True), (False, True)]
+    assert [(key[4], bool(kept)) for key, kept in inserted.items()] == [(False, True), (True, True)]
