@@ -20,7 +20,7 @@ from ninja.openapi.schema import OpenAPISchema
 from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
-from pydantic_core import to_json
+from pydantic_core import to_json, to_jsonable_python
 
 from . import _patches
 from . import _structs as structs
@@ -165,7 +165,15 @@ _encoder = Encoder()
 
 
 class Renderer(JSONRenderer):
-    """JSON written by pydantic, unless a class of one's own has an encoder or options for `json`."""
+    """
+    JSON written by pydantic, unless a class of one's own has an encoder or options for `json`. Takes the place of
+    `JSONRenderer` of ninja (1.8), which calls `json.dumps`: Python code runs for each value that `json` does not know.
+
+    The text has no spaces after `:` and `,`, characters are not escaped, and NaN is `null`.
+
+    Its text is UTF-8, which has no place for half of a pair of surrogates (`"\\ud800"`). JSON can hold one in its
+    escaped form, so a client can send it: writing it back is an error, as in FastAPI.
+    """
 
     encoder_class = Encoder
 
@@ -173,6 +181,23 @@ class Renderer(JSONRenderer):
         if self.json_dumps_params or self.encoder_class is not Encoder:
             return super().render(request, data, response_status=response_status)
         return to_json(data, by_alias=False, inf_nan_mode="null", fallback=_encoder.default)
+
+
+def plain(value: Any) -> Any:
+    """
+    The same value with only what JSON has, for what another writer does not know: as `Renderer` writes it.
+
+    That writer asks again with what it gets. So a value that is plain already is an error, and not a loop: msgspec
+    knows `None` and `True`, but not as the keys of a dictionary.
+    """
+    made = to_jsonable_python(value, by_alias=False, inf_nan_mode="null", fallback=_encoder.default)
+    if made is value:
+        raise TypeError(f"{value!r} cannot be the key of a dictionary")
+    return made
+
+
+#: The functions that write JSON as unchained does; `unchained.renderers` adds its own
+OURS: set[Any] = {Renderer.render}
 
 
 @cache

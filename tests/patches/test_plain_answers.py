@@ -129,6 +129,7 @@ PLAIN: list[tuple[Any, Callable[[], Any], bool]] = [
     (list[Written], lambda: [{"name": "a"}, Written(name="b")], True),
     (list[Checked], lambda: [{"name": "a"}, Checked(name="b")], True),
     (dict[str, int], lambda: {"a": 1}, True),
+    (Tree, lambda: {"name": "a", "inside": [{"name": "b"}]}, True),
     # what ninja's code is for
     (Item, lambda: {"id": lambda: 4, "name": "called"}, False),
     (Deep, lambda: {"one": {"id": 1}, "many": ({"id": one} for one in range(3))}, False),
@@ -142,7 +143,6 @@ PLAIN: list[tuple[Any, Callable[[], Any], bool]] = [
     (list[Path], lambda: [{"author.name": "a"}, {}], False),
     (list[Method], lambda: [{"title": "a"}, Method.model_validate({"name": "b"})], False),
     (Anything, lambda: {"value": lambda: "called"}, False),
-    (Tree, lambda: {"name": "a", "inside": [{"name": "b"}]}, False),
     (list[Item], lambda: ({"id": one} for one in range(3)), False),
     (tuple[Item, ...], lambda: ({"id": 1},), False),
 ]

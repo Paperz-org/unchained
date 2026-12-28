@@ -278,19 +278,19 @@ def test_a_schema_that_waits_for_another() -> None:
 
 
 @pytest.fixture
-def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def older_pydantic(monkeypatch: pytest.MonkeyPatch) -> None:
     """One that cannot make a validator without ninja's code."""
-    caches: list[Any] = [input_patch._validator, input_patch._body, schemas._of_model]
-    monkeypatch.setattr(input_patch, "_CAN_REBUILD", False)
-    for one in caches:
-        one.cache_clear()
-    yield
-    for one in caches:
-        one.cache_clear()
+    monkeypatch.setattr(schemas, "CAN_REBUILD", False)
 
 
 @pytest.mark.django_db
 def test_with_an_older_pydantic(older_pydantic: None) -> None:
+    class Simple(Schema):  # what is known of a schema is kept with it
+        name: str
+
+    class Tag(Schema):
+        name: str
+
     api = API()
 
     @api.post("/")

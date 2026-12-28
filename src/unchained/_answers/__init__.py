@@ -6,6 +6,9 @@ the rows of a query or objects become dictionaries, which pydantic or msgspec ch
 
 - `plans`: the plan, and the dictionaries, from objects or from the rows of a query
 - `relations`: what the answer reads of other models, loaded with it
-- `schemas`: the plan of a schema, and what pydantic writes. Those of a struct are in `_structs`
-- `values`: how pydantic writes dates and the like as Django does
+- `nodes`: what is understood of the schemas of pydantic
+- `schemas`: the plan of a schema, and what pydantic checks and writes. Those of a struct are in `_structs`
+- `views`: what a view returns, completed and read as its answer needs it
+
+Dates, durations and the like have the formats of who writes them, pydantic or msgspec, and not those of Django.
 """

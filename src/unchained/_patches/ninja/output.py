@@ -1,12 +1,28 @@
 """
-Answers become JSON in one go: what is in them, then what pydantic or msgspec makes of it. See `unchained._answers`.
+Answers become JSON in one go. Replaces `Operation._result_to_response` and `Operation._validate_stream_item` of
+ninja (1.8), for an answer and for each item of a stream.
 
-ninja calls Python code for each object, then makes dictionaries, then JSON.
+What ninja does: it wraps the answer and each object inside in Python code (`DjangoGetter`), that pydantic calls for
+each attribute. pydantic makes objects of the schemas, `model_dump` turns these into dictionaries, and Python's `json`
+writes them.
+
+Why it is a problem: a list of 100 objects is read, made and copied several times, one attribute at a time. This is
+most of the time of such a request, once its query is done.
+
+How ours works: a schema is prepared once for what a view returns (`unchained._answers`). Then each answer takes two
+steps, checking and writing, and pydantic does each in one call: `to_json` writes the text directly. An answer that is
+not understood is checked by ninja's code, and written in the same way.
+
+What it changes:
+
+- Dates, durations and the like have the formats of pydantic, not those of Django.
+- pydantic knows that it writes JSON: a serializer with `when_used="json"` runs, as in FastAPI, and not with ninja.
+- Code of the user runs once to write an answer. When a check fails, ninja checks again to give the error that is
+  known, so validators may run twice for a wrong answer.
+- An API or a renderer that has its own `create_response` or `render` gets values, as with ninja.
 """
 
 import sys
-from contextlib import suppress
-from functools import cache
 from typing import Annotated, Any
 
 from django.db.models import Model, QuerySet
@@ -19,38 +35,36 @@ from ninja.responses import Status
 from ninja.streaming import _serialize_item
 from pydantic import BaseModel, TypeAdapter
 
-from ..._answers.plans import Rows, dictionaries
-from ..._answers.schemas import Writer, of_data, of_objects, of_page, of_values
+from ..._answers.plans import Rows
+from ..._answers.schemas import Refused, Writer, holds_data, of_objects, of_page, of_values
 from ..._answers.views import Page
+from ..._keeping import with_its_class
 from ..._structs import write
-from ...routing import Encoder, Renderer
+from ...routing import OURS, Encoder, Renderer
 
 _ninja: Any = Operation._result_to_response
 _fallback = Encoder().default
+#: What pydantic reads as ninja does; a subclass may have its own way to give what is inside
+_VALUES = {dict, list, str, int, float, bool, Page}
 _OPTIONS = ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none")
 
 
-@cache
-def _is_known(api: Any, renderer: Any) -> bool:
-    """Whether pydantic or msgspec writes the answers of an API: another renderer has its own way."""
-    render = renderer.render
-    return api.create_response is NinjaAPI.create_response and (
-        render is Renderer.render or getattr(render, "is_known", False)
-    )
-
-
-def _writes_json(api: Any, charset: str = "utf-8") -> bool:
-    renderer: Any = api.renderer
-    known: Any = _is_known  # its arguments are classes, which mypy finds not hashable
+def _is_ours(renderer: Any) -> bool:
+    """Whether a renderer writes JSON as unchained does. It is asked as it is now: one can be changed at any time."""
     return (
-        known(type(api), type(renderer))
+        getattr(renderer.render, "__func__", None) in OURS
         and renderer.encoder_class is Encoder
         and not renderer.json_dumps_params
-        and charset == "utf-8"
     )
 
 
-@cache
+def _is_direct(api: Any, charset: str = "utf-8") -> bool:
+    """Whether the JSON is the whole answer: an API can put something around it."""
+    is_usual = getattr(api.create_response, "__func__", None) is NinjaAPI.create_response
+    return is_usual and charset == "utf-8" and _is_ours(api.renderer)
+
+
+@with_its_class
 def _by_ninja(model: Any) -> Writer:
     """For what only ninja's code can read."""
     field: Any = model.model_fields["response"]
@@ -63,7 +77,7 @@ def _by_ninja(model: Any) -> Writer:
         return model.model_validate(ResponseObject(value), context=context).response
 
     annotated: Any = Annotated
-    return Writer(None, validate, TypeAdapter(annotated[kind, field]).serializer, False)
+    return Writer(None, validate, TypeAdapter(annotated[kind, field]).serializer, holds_data(model))
 
 
 def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
@@ -79,20 +93,17 @@ def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
     return result, status, model if isinstance(status, int) else NOT_SET
 
 
-def _page(result: dict[Any, Any], model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
+def _page(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
     """The same for a dictionary that holds lists of objects."""
     if type(result) is Page:
         (attribute,) = (key for key, value in result.items() if type(value) is list)
-        found = of_page(model, ((attribute, result.model),), makes_objects)
-        return (result, found[0]) if found else None
+        writer = of_page(model, ((attribute, result.model),), makes_objects)
+        return (result, writer) if writer else None
     lists = {key: [*value] for key, value in result.items() if isinstance(value, list | QuerySet) and value}
     held = {key: kinds.pop() for key, value in lists.items() if len(kinds := {*map(type, value)}) == 1}
     held = {key: kind for key, kind in held.items() if issubclass(kind, Model)}
     found = of_page(model, tuple(held.items()), makes_objects) if held else None
-    if not found:
-        return None
-    writer, plans = found
-    return {**result, **{key: dictionaries(lists[key], plan) for key, plan in plans.items()}}, writer
+    return ({**result, **lists}, found) if found else None
 
 
 def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | None:
@@ -100,67 +111,82 @@ def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | 
     if type(result) is Rows:
         writer = of_objects(model, result.model, True, makes_objects)
         return (result, writer) if writer else None
-    if type(result) in (dict, list, str, int, float, bool) and (writer := of_data(model)):
-        return result, writer
-    if type(result) in (dict, Page) and (page := _page(result, model, makes_objects)):
-        return page
-    if isinstance(result, Model):
-        kinds, many = {type(result)}, False
-    elif isinstance(result, list | QuerySet):
-        result, many = result if type(result) is list else [*result], True
-        kinds = {*map(type, result)}
-    else:
-        kinds, many = {type(result)}, False
-    if not any(issubclass(kind, Model) for kind in kinds):
-        writer = of_values(model) if type(result) in (dict, list, Page) else None
+    if isinstance(result, QuerySet):
+        result = [*result]
+    many = type(result) is list
+    kinds = {*map(type, result)} if many else {type(result)}
+    kind: Any = kinds.pop() if len(kinds) == 1 else None
+    if kind and issubclass(kind, Model):
+        writer = of_objects(model, kind, many, makes_objects)
         return (result, writer) if writer else None
-    if len(kinds) != 1:
+    if any(issubclass(one, Model) for one in kinds):
         return None
-    kind = kinds.pop()
-    writer = of_objects(model, kind, many, makes_objects)
+    writer = of_values(model) if type(result) in _VALUES else None
+    may_hold = type(result) in (dict, Page) and not (writer and writer.is_data)
+    if may_hold and (page := _page(result, model, makes_objects)):
+        return page
     return (result, writer) if writer else None
 
 
-def _made(self: Any, request: Any, value: Any, writer: Writer, context: dict[str, Any], is_known: bool) -> Any:
-    """The JSON, by pydantic or by msgspec when the API is set to it; or the values, when they are for ninja to write."""
-    if writer.plan:
-        value = dictionaries(value, writer.plan)
-    valid = writer.validate(value, context=context)
-    options = {name: getattr(self, name) for name in _OPTIONS}
-    renderer = self.api.renderer
-    if is_known and type(renderer).render is Renderer.render:
-        return writer.serializer.to_json(valid, **options, context=context, fallback=_fallback)
-    if not (is_known and writer.is_loose and not any(options.values())):  # else msgspec takes it as it is
-        valid = writer.serializer.to_python(valid, **options, context=context)
-    return renderer.render(request, valid, response_status=context["response_status"]) if is_known else valid
-
-
-def _found(self: Any, request: Any, value: Any, status: int, model: Any, is_known: bool) -> Any:
-    context = {"request": request, "response_status": status}
+def _checked(self: Any, value: Any, model: Any, context: dict[str, Any]) -> tuple[Any, Writer]:
+    """What to write, and how. A wrong value is checked again by ninja, for its error is the one that is known."""
     if found := _read(value, model, self.exclude_defaults):  # a dictionary does not know its defaults
-        # a wrong value, for pydantic too, has the error of ninja's code
-        with suppress(AttributeError, ValueError):
-            return _made(self, request, *found, context, is_known)
-    return _made(self, request, value, _by_ninja(model), context, is_known)
+        ready, writer = found
+        try:
+            return writer.checked(ready, context), writer
+        except Refused:
+            pass
+    writer = _by_ninja(model)
+    return writer.validate(value, context=context), writer
+
+
+def _written(self: Any, request: Any, value: Any, writer: Writer, context: dict[str, Any], is_direct: bool) -> Any:
+    """The JSON, or values when something else than unchained does more with them. This runs once: it may run code."""
+    api, serializer = self.api, writer.serializer
+    has_options = self.by_alias or self.exclude_unset or self.exclude_defaults or self.exclude_none
+    # values without a schema have the formats of the renderer; pydantic writes schemas, whatever the renderer
+    if is_direct and writer.is_data and not has_options and api.renderer.render.__func__ is not Renderer.render:
+        return api.renderer.render(request, value, response_status=context["response_status"])
+    options: dict[str, Any] = {"by_alias": self.by_alias, "context": context, "fallback": _fallback}
+    if has_options:
+        options |= {name: getattr(self, name) for name in _OPTIONS}
+    if is_direct:
+        return serializer.to_json(value, **options)
+    mode = "json" if not writer.is_data and _is_ours(api.renderer) else "python"
+    return serializer.to_python(value, mode=mode, **options)
 
 
 def _item(self: Any, item: Any, request: Any) -> str:
-    """The JSON of an item in a stream."""
-    is_known = _writes_json(self.api)
-    made = _found(self, request, item, 200, self.stream_item_model, is_known)
-    return made.decode() if is_known else _serialize_item(made)
+    """
+    The JSON of an item in a stream. Replaces `Operation._validate_stream_item` of ninja (1.8).
+
+    ninja makes an object of the schema for each item, then a dictionary, that `json` writes. Here an item is an answer
+    like any other. Its text has no spaces after `:` and `,`, and characters are not escaped.
+    """
+    is_direct = _is_direct(self.api)
+    context = {"request": request, "response_status": 200}
+    made = _written(self, request, *_checked(self, item, self.stream_item_model, context), context, is_direct)
+    return made.decode() if is_direct else _serialize_item(made)
 
 
 def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpResponse) -> Any:
+    """
+    The response of a view. Replaces `Operation._result_to_response` of ninja (1.8).
+
+    ninja checks the value in Python code that runs for each attribute, dumps it, and gives it to its renderer. Here it
+    is checked by pydantic alone when its schema allows it, and written in one call. What has no declared response, and
+    responses of Django, are still for ninja's function. See above for what changes.
+    """
     value, status, model = _asked(self, result)
     if model is NOT_SET or model is None:
         return _ninja(self, request, result, temporal_response)
-    is_known = _writes_json(self.api, temporal_response.charset)
-    content = write(model, value) if is_known and "msgspec" in sys.modules else None
+    is_direct = _is_direct(self.api, temporal_response.charset)
+    content = write(model, value) if is_direct and "msgspec" in sys.modules else None
     if content is None:
-        content = _found(self, request, value, status, model, is_known)
+        context = {"request": request, "response_status": status}
+        content = _written(self, request, *_checked(self, value, model, context), context, is_direct)
     temporal_response.status_code = status
-    if not is_known:
+    if not is_direct:
         return self.api.create_response(request, content, temporal_response=temporal_response)
     temporal_response.content = content
     return temporal_response

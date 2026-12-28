@@ -214,8 +214,8 @@ SHORT: list[Any] = [
     WholeDate,
     ComputedDate,
 ]
-SHORT += [Nested, Tagged, Around, NestedWritten]
-LONG: list[Any] = [Deep, Text, Several, ColumnInside]
+SHORT += [Nested, Tagged, Around, NestedWritten, ColumnInside]
+LONG: list[Any] = [Deep, Text, Several]
 OPTIONS: list[dict[str, Any]] = [
     {},
     {"by_alias": False},

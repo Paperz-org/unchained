@@ -1,50 +1,40 @@
 """
-What a request sends, checked by pydantic in one go.
+What a request sends, checked by pydantic in one go. Replaces `ParamModel.resolve` and `HeaderModel.get_request_data`
+of ninja (1.8).
 
-ninja wraps each object in Python code that is there to read models of Django. JSON, a query or
-a form has none: pydantic gets the same schema without it.
+What ninja does: a body is read by Python's `json`, and each object in it is wrapped in Python code that is there to
+read models of Django. For each request, it also looks at all the fields to know where each parameter goes, and makes
+an object of all the headers.
 
-It also reads a JSON body by itself, where that gives what `json` then pydantic give. Anything it
-refuses is read again in the usual way, which says why.
+Why it is a problem: what a client sends has no object of Django, so this code does nothing, for each object of each
+request.
 
-What each parameter is made of, and where a header is, are worked out once.
+How ours works: pydantic gets the same schema without ninja's code (`_Direct`), and reads the JSON by itself where that
+gives what `json` then pydantic give (`_in_json`). What each parameter is made of, and where a header is, are worked
+out once. A schema that is not understood keeps ninja's way, see `unchained._answers.nodes`.
+
+What it changes: what is refused is read again by ninja, whose errors are those that are known. So the validators of
+the user may run twice for a wrong request, as they have no effect but their answer.
 """
 
 import sys
-from functools import cache
 from types import NoneType, SimpleNamespace
 from typing import Any, NamedTuple, get_args
 
 from django.http import HttpRequest
 from django.http.request import HttpHeaders
-from ninja import Schema
 from ninja.operation import Operation
 from ninja.params.models import BodyModel, HeaderModel, ParamModel
 from ninja.parser import Parser
 from pydantic import ValidationError
-from pydantic_core import SchemaValidator
 
+from ..._answers.nodes import Left, closed, is_ninja, is_simple, opened, rebuilt, understood
+from ..._answers.schemas import rebuilt_validator
+from ..._keeping import with_its_class
 from ..._structs import read
 
-_ninja: Any = vars(Schema)["_run_root_validator"].__func__
-#: where a schema has others
-_INSIDE = {"schema", "items_schema", "keys_schema", "values_schema", "extras_schema", "definitions", "steps"}
-
-
-def is_ninja(node: Any) -> bool:
-    """Whether this part of a schema of pydantic is the code that ninja puts around each of its own."""
-    return node["type"] == "function-wrap" and getattr(node["function"]["function"], "__func__", None) is _ninja
-
-
-def is_simple(schema: Any) -> bool:
-    """Whether ninja's code gives pydantic what is in the object, and nothing else."""
-    if schema._ninja_resolvers or schema.model_config.get("extra") or schema.model_config.get("validate_assignment"):
-        return False
-    validators = schema.__pydantic_decorators__.model_validators
-    # one that runs before may count on what ninja gives
-    if any(one.info.mode != "after" for name, one in validators.items() if name != "_run_root_validator"):
-        return False
-    return all(isinstance(field.validation_alias, str | None) for field in schema.model_fields.values())
+#: What it chooses depends on what is inside: it keeps ninja's code
+_UNIONS = {"union", "tagged-union"}
 
 
 class _Direct:
@@ -56,46 +46,35 @@ class _Direct:
         self.core = self.of(core)
 
     def of(self, node: Any) -> Any:
-        if isinstance(node, list | tuple):
-            return type(node)(map(self.of, node))
-        if not isinstance(node, dict):
+        if node["type"] in _UNIONS:
+            self.unions = True
             return node
-        kind = node.get("type")
-        if kind in ("union", "tagged-union"):
-            self.unions = True  # what it chooses depends on what is inside
-            return node
-        if kind == "function-wrap" and is_ninja(node) and is_simple(node["function"]["function"].__self__):
+        if is_ninja(node) and is_simple(node["function"]["function"].__self__):
+            understood(node, "serialization")
             self.found += 1
             inner = self.of(node["schema"])
             return {**inner, "ref": node["ref"]} if "ref" in node else inner
-        return {
-            name: {key: self.of(field) for key, field in value.items()}
-            if name == "fields" and isinstance(value, dict)
-            else self.of(value)
-            if name in _INSIDE
-            else value
-            for name, value in node.items()
-        }
+        return rebuilt(node, self.of, "serialization")  # which has nothing to do with reading
 
 
-#: pydantic takes the validator a class already has, with ninja's code, unless told otherwise
-_CAN_REBUILD = "_use_prebuilt" in (SchemaValidator.__text_signature__ or "")
+@with_its_class
+def _direct(model: Any) -> _Direct | None:
+    """None when the schema has something that is not understood."""
+    try:
+        return _Direct(model.__pydantic_core_schema__)
+    except Left:
+        return None
 
 
-def validator(core: Any) -> Any:
-    make: Any = SchemaValidator
-    return make(core, _use_prebuilt=False).validate_python if _CAN_REBUILD else None
-
-
-@cache
+@with_its_class
 def _validator(model: Any) -> Any:
     """None when it would not differ from ninja's."""
-    if not model.__pydantic_complete__:
+    if not model.__pydantic_complete__ or not (direct := _direct(model)):
         return None
-    direct = _Direct(model.__pydantic_core_schema__)
     if not direct.found or (direct.unions and direct.core["type"] == "definitions"):
         return None
-    return validator(direct.core)
+    made = rebuilt_validator(direct.core)
+    return made and made.validate_python
 
 
 #: What pydantic reads alike in JSON and in what `json` makes of it. Not a union, which may choose another way
@@ -112,7 +91,7 @@ _CHANGES = {"strict", "coerce_numbers_to_str", "val_json_bytes"}
 
 
 def _in_json(node: Any) -> Any:
-    """The same schema for JSON, or None when a part of it might be read in another way."""
+    """The same schema for JSON. Raises `Left` when a part of it might be read in another way."""
     kind, function = node["type"], node.get("function")
     if (
         kind not in _ALIKE
@@ -123,21 +102,10 @@ def _in_json(node: Any) -> Any:
         or (function and function["type"] != "no-info")  # it can tell whether it is JSON
         or not isinstance(node.get("validation_alias"), str | None)
     ):
-        return None
-    found = {**node}
-    if kind == "float":
-        found["allow_inf_nan"] = False  # what is too large is an error for `json`'s integers only
-    for name in _INSIDE & node.keys():
-        many = isinstance(node[name], list | tuple)
-        inside = [_in_json(one) for one in (node[name] if many else [node[name]])]
-        if None in inside:
-            return None
-        found[name] = inside if many else inside[0]
-    if "fields" in node:
-        found["fields"] = {name: _in_json(field) for name, field in node["fields"].items()}
-        if None in found["fields"].values():
-            return None
-    return found
+        raise Left
+    made = rebuilt(node, _in_json, "serialization")
+    # what is too large is an error for `json`'s integers only
+    return {**made, "allow_inf_nan": False} if kind == "float" else made
 
 
 class _Body(NamedTuple):
@@ -146,47 +114,42 @@ class _Body(NamedTuple):
     name: str | None
 
 
-@cache
+@with_its_class
 def _body(model: Any) -> _Body | None:
     """How to read a body without `json`."""
     usual: Any = BodyModel
     if (
-        not (issubclass(model, BodyModel) and model.__pydantic_complete__ and _CAN_REBUILD)
+        not (issubclass(model, BodyModel) and model.__pydantic_complete__)
         or model.get_request_data.__func__ is not usual.get_request_data.__func__
         or getattr(model, "__ninja_flatten_map__", None)
-        or (core := _in_json(_Direct(model.__pydantic_core_schema__).core)) is None
+        or not (direct := _direct(model))
     ):
         return None
+    try:
+        core, definitions = opened(_in_json(direct.core))
+    except Left:
+        return None
+    config = None
     if name := getattr(model, "__read_from_single_attr__", None):
-        inner, definitions = core, None
-        if core["type"] == "definitions":
-            inner, definitions = core["schema"], core["definitions"]
-        if inner["type"] != "model" or inner["schema"]["type"] != "model-fields":
+        if core["type"] != "model" or core["schema"]["type"] != "model-fields":
             return None
-        field = inner["schema"]["fields"].get(name)
+        field = core["schema"]["fields"].get(name)
         if not field or field.get("validation_alias"):
             return None
-        core, config = field["schema"], inner.get("config")
-        if definitions:
-            core = {"type": "definitions", "schema": core, "definitions": definitions}
-    else:
-        config = None
-    make: Any = SchemaValidator
-    return _Body(make(core, config, _use_prebuilt=False).validate_json, name)
+        core, config = field["schema"], core.get("config")
+    made = rebuilt_validator(closed(core, [*definitions.values()]), config)
+    return _Body(made.validate_json, name) if made else None
 
 
 _parse_body: Any = Parser.parse_body
 
 
 def _read(cls: Any, request: Any, api: Any) -> Any:
-    """The parameters in a JSON body, or None to read it in the usual way."""
+    """The parameters in a JSON body, or None when `json` has to read it. Raises pydantic's error for a wrong one."""
     how = _body(cls)
     if how is None or getattr(api.parser.parse_body, "__func__", None) is not _parse_body or not request.body:
         return None
-    try:
-        value = how.read(request.body, context={"request": request})
-    except ValidationError:
-        return None
+    value = how.read(request.body, context={"request": request})
     return {how.name: value} if how.name else value
 
 
@@ -201,7 +164,7 @@ _map_data_paths: Any = ParamModel._map_data_paths
 _map_data_path: Any = ParamModel._map_data_path
 
 
-@cache
+@with_its_class
 def _places(cls: Any) -> _Places | None:
     """Where each parameter goes: ninja looks at all the fields for each request."""
     paths = getattr(cls, "__ninja_flatten_map__", None)
@@ -235,13 +198,19 @@ def _placed(places: _Places, sent: Any) -> dict[str, Any]:
 _headers: Any = vars(HeaderModel)["get_request_data"].__func__
 
 
-@cache
+@with_its_class
 def _in_meta(cls: Any) -> tuple[tuple[str, str], ...]:
     return tuple((name, HttpHeaders.to_wsgi_name(name)) for name in cls.__ninja_flatten_map__)
 
 
 def _sent_headers(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
-    """Those that are declared, from where Django keeps them: `request.headers` makes an object of all of them."""
+    """
+    The headers that are declared. Replaces `HeaderModel.get_request_data` of ninja (1.8).
+
+    ninja looks for each one in `request.headers`, for which Django (5.2 to 6.1) makes a dictionary of all the headers
+    of the request. Here each is read where Django keeps it, `request.META`. A request with `headers` of its own, as
+    in tests, is read by ninja's function.
+    """
     if "headers" in vars(request) or getattr(type(request), "headers", None) is not HttpRequest.headers:
         return _headers(cls, request, api, path_params)
     sent = request.META
@@ -269,16 +238,27 @@ _READS_OBJECTS = _reads_objects()
 
 
 def _resolve(cls: Any, request: Any, api: Any, path_params: Any) -> Any:
+    """
+    The parameters of a view from one place: body, query, path... Replaces `ParamModel.resolve` of ninja (1.8).
+
+    ninja makes Python objects of what is sent, finds the place of each parameter, then checks them with its code
+    around each schema. Here msgspec or pydantic reads the body by itself when it can, and the places are known. What
+    is wrong is checked by ninja's validator, whose errors are those that are known: validators then run twice.
+    """
     if "msgspec" in sys.modules and (found := read(cls, request, api)) is not None:
         return _given(found)
-    if (known := _read(cls, request, api)) is not None:
-        return _given(known)
+    validate = _validator(cls)
+    try:
+        if (known := _read(cls, request, api)) is not None:
+            return _given(known)
+    except ValidationError:
+        validate = None
     data = cls.get_request_data(request, api, path_params)
     if data is None:
         return _given(cls())
     data = _placed(places, data) if (places := _places(cls)) else cls._map_data_paths(data)
     context = {"request": request}
-    if validate := _validator(cls):
+    if validate:
         try:
             return _given(validate(data, context=context))
         except ValidationError:
