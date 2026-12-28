@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from functools import partial
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -195,7 +196,7 @@ def held(root: Any) -> Iterator[Any]:
     seen, left = set[int](), [root]
     while left:
         one = left.pop()
-        if id(one) in seen or isinstance(one, type) or callable(one) or hasattr(one, "__path__"):
+        if id(one) in seen or issubclass(type(one), (type, ModuleType)) or callable(one):
             continue
         seen.add(id(one))
         yield one
