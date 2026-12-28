@@ -1,5 +1,6 @@
 """Answers and streams made of dictionaries and schemas: as ninja gives them, without its code around each."""
 
+import asyncio
 import datetime
 import json
 from collections.abc import Callable, Iterator
@@ -7,14 +8,17 @@ from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
+import msgspec
 import pytest
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from ninja.streaming import JSONL, SSE
+from ninja.testing import TestAsyncClient
 from pydantic import ConfigDict, Field, computed_field, field_serializer, field_validator
 
 from tests.shelf.models import Author, Book, Scan
 from unchained import API, Schema, paginate
 from unchained._patches.ninja import output
+from unchained.renderers import MsgspecRenderer
 from unchained.testing import TestClient
 
 pytestmark = [pytest.mark.django_db, pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")]
@@ -279,3 +283,31 @@ def test_pages_of_dictionaries(left: list[Any]) -> None:
     found, is_direct = both(api, left, "/?limit=2&offset=1")
     assert is_direct
     assert found[1] == {"items": [{"id": 1, "name": "none"}, {"id": 2, "name": "none"}], "count": 5}
+
+
+class Held(msgspec.Struct):
+    name: str = "none"
+
+
+@pytest.mark.parametrize("response", [Item, list[Item], dict, Any, Held], ids=str)
+@pytest.mark.parametrize("renderer", [None, MsgspecRenderer()], ids=["pydantic", "msgspec"])
+def test_a_view_may_answer_by_itself(response: Any, renderer: Any) -> None:
+    """A redirect, or a status with its body, whatever the route declares."""
+    api = API(renderer=renderer) if renderer else API()
+    declared = {200: response, 403: dict[str, str]}
+    api.get("/there", response=declared)(lambda: HttpResponseRedirect("/login"))
+    api.get("/raw", response=response)(lambda: HttpResponse("raw", status=202))
+    api.get("/refused", response=declared)(lambda: (403, {"detail": "no"}))
+
+    @api.get("/async", response=response)
+    async def view(request: HttpRequest) -> Any:
+        return HttpResponse("raw", status=202)
+
+    client = TestClient(api)
+    there = client.get("/there")
+    assert (there.status_code, there["Location"]) == (302, "/login")
+    for raw in (client.get("/raw"), asyncio.run(TestAsyncClient(api).get("/async"))):
+        assert (raw.status_code, raw.content) == (202, b"raw")
+    with pytest.warns(DeprecationWarning):
+        refused = client.get("/refused")
+    assert (refused.status_code, refused.json()) == (403, {"detail": "no"})

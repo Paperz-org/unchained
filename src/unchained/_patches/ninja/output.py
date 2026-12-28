@@ -11,6 +11,7 @@ from typing import Annotated, Any
 
 from django.db.models import Model, QuerySet
 from django.http import HttpResponse
+from django.http.response import HttpResponseBase
 from ninja import NinjaAPI
 from ninja.constants import NOT_SET
 from ninja.operation import Operation, ResponseObject
@@ -66,7 +67,10 @@ def _by_ninja(model: Any) -> Writer:
 
 
 def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
-    """The answer, its status and what is declared for it, as ninja finds them."""
+    """The answer, its status and what is declared for it, as ninja finds them; nothing for what ninja answers itself."""
+    # a redirect, or a status with its body
+    if isinstance(result, HttpResponseBase) or (isinstance(result, tuple) and len(result) == 2):
+        return result, 200, NOT_SET
     models: Any = self.response_models
     status: Any = next(iter(models)) if len(models) == 1 else 200
     if isinstance(result, Status):
