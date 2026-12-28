@@ -1,19 +1,28 @@
 name: Test
 on:
   workflow_call:
+    inputs:
+      runs:
+        description: What to test with, as JSON
+        type: string
+        # "oldest": the first version that pyproject.toml allows of each library
+        default: |
+          [
+            { "python": "3.11", "versions": "oldest" },
+            { "python": "3.11", "versions": "Django 5.2" },
+            { "python": "3.12", "versions": "Django 6.0" },
+            { "python": "3.14", "versions": "Django 6.1" },
+            { "python": "3.14", "versions": "Django 6.1", "patches": "off" }
+          ]
 
 jobs:
   test:
-    name: Python ${{ matrix.python }}, Django ${{ matrix.django }}${{ matrix.patches == 'off' && ', no patches' || '' }}
+    name: Python ${{ matrix.python }}, ${{ matrix.versions }}${{ matrix.patches == 'off' && ', no patches' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: "3.11", django: "5.2" }
-          - { python: "3.12", django: "6.0" }
-          - { python: "3.14", django: "6.1" }
-          - { python: "3.14", django: "6.1", patches: "off" }
+        include: ${{ fromJSON(inputs.runs) }}
     services:
       postgresql:
         image: postgres:17
@@ -28,6 +37,8 @@ jobs:
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 2s --health-retries 60
     env:
+      UV_PYTHON: ${{ matrix.python }}
+      VERSIONS: ${{ matrix.versions }}
       # "0": without what only makes requests faster
       UNCHAINED_PATCHES: ${{ matrix.patches == 'off' && '0' || '1' }}
       POSTGRESQL: postgres@127.0.0.1:5432
@@ -41,5 +52,19 @@ jobs:
         with:
           version: "latest"
 
+      - name: Install the libraries
+        run: |
+          case "$VERSIONS" in
+            oldest)
+              uv sync --resolution lowest-direct ;;
+            newest)  # even those that pyproject.toml does not allow yet
+              uv sync --upgrade
+              uv pip install --python .venv --upgrade $(uv run --no-sync python .github/libraries.py) ;;
+            *)
+              uv sync
+              uv pip install --python .venv "django~=${VERSIONS#Django }.0" ;;
+          esac
+          uv pip list --python .venv
+
       - name: Test
-        run: uv run --isolated --python ${{ matrix.python }} --with "django~=${{ matrix.django }}.0" pytest ${{ matrix.patches != 'off' && '--cov --cov-fail-under=98' || '' }}
+        run: uv run --no-sync pytest ${{ matrix.patches != 'off' && '--cov --cov-fail-under=98' || '' }}
