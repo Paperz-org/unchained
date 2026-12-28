@@ -1,8 +1,9 @@
-"""Values that pydantic writes by itself: as `json` and Django's encoder do, or left to them."""
+"""Values of every type: as pydantic writes them, in whatever way the answer was read."""
 
 import datetime
 import enum
 import ipaddress
+import json
 import random
 import uuid
 from collections.abc import Callable, Iterator
@@ -24,6 +25,7 @@ from pydantic import (
     IPvAnyAddress,
     PlainSerializer,
     RootModel,
+    TypeAdapter,
     computed_field,
     field_serializer,
     model_serializer,
@@ -53,26 +55,16 @@ OPTIONS: list[dict[str, Any]] = [
 ]
 
 
-@pytest.fixture(autouse=True)
-def written(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
-    """Whether each answer was written without the encoder."""
-    found: list[bool] = []
-    usual: Any = output_patch._written
-
-    def spy(*args: Any) -> Any:
-        content = usual(*args)
-        found.append(content is not None)
-        return content
-
-    monkeypatch.setattr(output_patch, "_written", spy)
-    return found
-
-
 def same(response: Any, value: Any, api: API | None = None, **options: Any) -> Any:
     """The answer, once it is known to be ninja's, with the types of its values."""
     direct, expected = answers(response, lambda: value, api, **options)
     assert repr(direct) == repr(expected)
     return direct[1]
+
+
+def by_pydantic(schema: Any, values: list[Any], **options: Any) -> Any:
+    kind = TypeAdapter(many(schema))
+    return json.loads(kind.dump_json([schema.model_validate(value) for value in values], **options))
 
 
 def many(schema: Any) -> Any:
@@ -159,7 +151,7 @@ VALUES: list[tuple[Any, list[Any]]] = [
     (Literal["a", 1, True] | None, ["a", 1, True, None]),
     (IPvAnyAddress, [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")]),
     (Annotated[str, AfterValidator(str.upper)], ["a"]),
-    (Annotated[datetime.datetime, PlainSerializer(lambda _: 1, when_used="json")], [DAY]),  # ninja never uses it
+    (Annotated[datetime.datetime, PlainSerializer(lambda _: 1, when_used="json")], [DAY]),
     (Any, [None, 1, INF, "a", [1, {"a": [None, NAN]}], uuid.UUID(int=5), [DAY, Decimal("1.0")], (1, 2)]),
 ]
 
@@ -192,9 +184,9 @@ def alone(kind: Any) -> Any:
 
 @pytest.mark.parametrize("options", OPTIONS, ids=str)
 @pytest.mark.parametrize(("kind", "values"), VALUES, ids=range(len(VALUES)))
-def test_each_type(written: list[bool], kind: Any, values: list[Any], options: dict[str, Any]) -> None:
-    same(many(flat(kind)), trees(values), **options)
-    assert written == [True]
+def test_each_type(kind: Any, values: list[Any], options: dict[str, Any]) -> None:
+    found = same(many(flat(kind)), trees(values), **options)
+    assert repr(found) == repr(by_pydantic(flat(kind), trees(values), **options))
 
 
 @pytest.mark.parametrize(
@@ -208,11 +200,12 @@ def test_each_type(written: list[bool], kind: Any, values: list[Any], options: d
     ids=["numbers", "texts", "encoders", "enums"],
 )
 @pytest.mark.parametrize(("kind", "values"), VALUES, ids=range(len(VALUES)))
-def test_options_for_the_json_of_pydantic_are_not_used_by_ninja(kind: Any, values: list[Any], config: Any) -> None:
-    same(many(flat(kind, **config)), trees(values))
+def test_options_for_the_json_of_pydantic(kind: Any, values: list[Any], config: Any) -> None:
+    schema = flat(kind, **config)
+    assert repr(same(many(schema), trees(values))) == repr(by_pydantic(schema, trees(values)))
 
 
-LEFT: list[tuple[Any, Any]] = [
+OTHERS: list[tuple[Any, Any]] = [
     (Any, {"a": DAY}),
     (Any, {None: 1}),
     (Any, {"a": [{INF: 1}]}),
@@ -221,13 +214,14 @@ LEFT: list[tuple[Any, Any]] = [
     (Any, [Number.ONE, Plain.A]),
     (Any, gettext_lazy("Yes")),
     (Any, [gettext_lazy("Yes")]),
-    (Any, "\ud800"),
     (Pair, Pair.A),
     (str | int, 3),
     (datetime.date | str, datetime.date(2026, 1, 2)),
     (tuple[datetime.datetime, ...], (DAY,)),
     (dict[int, datetime.datetime], {1: DAY}),
     (dict[bool, int], {True: 1}),
+    (dict[uuid.UUID, int], {uuid.UUID(int=1): 1}),
+    (datetime.time, datetime.time(1, 2, tzinfo=datetime.UTC)),
     (Annotated[datetime.datetime, PlainSerializer(lambda one: one.replace(microsecond=9))], DAY),
     (Annotated[Decimal, PlainSerializer(float)], Decimal("1.5")),
     (Annotated[str, AfterValidator(lambda _: DAY.replace(microsecond=1))], "a"),
@@ -235,8 +229,8 @@ LEFT: list[tuple[Any, Any]] = [
 ]
 
 
-@pytest.mark.parametrize(("kind", "value"), LEFT, ids=range(len(LEFT)))
-def test_what_is_left_to_json(kind: Any, value: Any) -> None:
+@pytest.mark.parametrize(("kind", "value"), OTHERS, ids=range(len(OTHERS)))
+def test_other_types(kind: Any, value: Any) -> None:
     same(alone(kind), Tree(value=value))
     same(many(alone(kind)), [Tree(value=value), Tree(value=value)])
 
@@ -244,9 +238,9 @@ def test_what_is_left_to_json(kind: Any, value: Any) -> None:
 @pytest.mark.parametrize(
     ("kind", "value"),
     [
-        (datetime.time, datetime.time(1, 2, tzinfo=datetime.UTC)),  # Django refuses it
         (bytes, b"\xff"),
-        (dict[uuid.UUID, int], {uuid.UUID(int=1): 1}),
+        (Any, "\ud800"),
+        (Any, object()),
     ],
 )
 def test_the_same_errors(kind: Any, value: Any) -> None:
@@ -336,40 +330,38 @@ INNER: dict[str, Any] = {"at": WHEN, "price": Decimal("1.0")}
 
 @pytest.mark.parametrize("options", OPTIONS, ids=str)
 @pytest.mark.parametrize(
-    ("schema", "value", "is_written"),
+    ("schema", "value"),
     [
-        (alone(Inner), INNER, True),
-        (alone(Inner), More(**INNER, more=WHEN), True),
-        (alone(Open), {"at": WHEN, "more": WHEN}, False),
-        (alone(Polymorphic), MorePolymorphic(at=WHEN, more=WHEN), False),
-        (alone(Dates), [WHEN], True),
-        (alone(Box[datetime.datetime]), {"held": WHEN}, True),
-        (alone(Box[Inner]), {"held": INNER}, True),
-        (alone(Box[Any]), {"held": {"a": WHEN}}, False),
-        (Shown, WHEN, True),
-        (ShownAsIs, WHEN, False),
-        (ShownInJson, WHEN, None),
-        (Hidden, WHEN, True),
+        (alone(Inner), INNER),
+        (alone(Inner), More(**INNER, more=WHEN)),
+        (alone(Open), {"at": WHEN, "more": WHEN}),
+        (alone(Polymorphic), MorePolymorphic(at=WHEN, more=WHEN)),
+        (alone(Dates), [WHEN]),
+        (alone(Box[datetime.datetime]), {"held": WHEN}),
+        (alone(Box[Inner]), {"held": INNER}),
+        (alone(Box[Any]), {"held": {"a": WHEN}}),
+        (Shown, WHEN),
+        (ShownAsIs, WHEN),
+        (ShownInJson, WHEN),
+        (Hidden, WHEN),
     ],
 )
-def test_schemas(written: list[bool], schema: Any, value: Any, is_written: bool | None, options: Any) -> None:
+def test_schemas(schema: Any, value: Any, options: Any) -> None:
     same(many(schema), trees([value]), **options)
-    assert is_written is None or written == [is_written]
 
 
 @pytest.mark.parametrize(
     ("kind", "default"),
     [(datetime.date, DAY), (Decimal, 1.5), (str, gettext_lazy("Yes")), (str, DAY), (uuid.UUID, "a")],
 )
-def test_a_default_that_is_not_of_its_type(written: list[bool], kind: Any, default: Any) -> None:
+def test_a_default_that_is_not_of_its_type(kind: Any, default: Any) -> None:
     """pydantic does not check it."""
     names = {"items": many(alone(datetime.datetime)), "other": kind}
     schema = type("Page", (Schema,), {"__annotations__": names, "other": default})
     same(schema, {"items": trees([WHEN])})
-    assert written == [False]
 
 
-def test_a_page(written: list[bool]) -> None:
+def test_a_page() -> None:
     class Item(Schema):
         value: datetime.datetime
 
@@ -380,27 +372,25 @@ def test_a_page(written: list[bool]) -> None:
         rate: float | None = INF
 
     same(Page, {"items": trees([WHEN]), "at": WHEN, "more": {"a": 1}})
-    assert written == [True]
     same(Page, {"items": trees([WHEN]), "at": WHEN, "more": {"a": WHEN}})
 
 
 @pytest.mark.parametrize(
-    ("response", "value", "is_written"),
+    ("response", "value"),
     [
-        (list[datetime.datetime], [WHEN, WHEN], True),
-        (dict[str, datetime.date | None], {"a": WHEN.date(), "b": None}, True),
-        (dict[str, Decimal], {"None": Decimal("1.0")}, False),
-        (list[float | None], [1.5, None, INF, NAN], True),
-        (dict[int, datetime.datetime], {1: WHEN}, False),
-        (dict[str, Any], {"a": WHEN}, False),
+        (list[datetime.datetime], [WHEN, WHEN]),
+        (dict[str, datetime.date | None], {"a": WHEN.date(), "b": None}),
+        (dict[str, Decimal], {"None": Decimal("1.0")}),
+        (list[float | None], [1.5, None, INF, NAN]),
+        (dict[int, datetime.datetime], {1: WHEN}),
+        (dict[str, Any], {"a": WHEN}),
     ],
 )
-def test_data_without_a_schema(written: list[bool], response: Any, value: Any, is_written: bool) -> None:
+def test_data_without_a_schema(response: Any, value: Any) -> None:
     same(response, value)
-    assert written == [is_written]
 
 
-def test_an_encoder_of_ones_own_writes_what_it_knows(written: list[bool]) -> None:
+def test_an_encoder_of_ones_own_writes_what_it_knows() -> None:
     class Own(Encoder):
         def default(self, o: Any) -> Any:
             return sorted(o) if isinstance(o, set) else "own"
@@ -414,12 +404,10 @@ def test_an_encoder_of_ones_own_writes_what_it_knows(written: list[bool]) -> Non
     api = partial(API, renderer=OwnRenderer())
     assert same(Two, Tree(value=WHEN), api()) == {"value": "own"}
     assert same(dict, {"a": {"c", "b", "a"}}, api()) == {"a": ["a", "b", "c"]}
-    assert written == [False, False]
     assert same(flat(float), trees([INF])[0], api())["value"] == INF  # it is not asked for these
-    assert written[2:] == [True]
 
 
-def test_a_renderer_with_its_own_way_keeps_it(written: list[bool]) -> None:
+def test_a_renderer_with_its_own_way_keeps_it() -> None:
     class Two(Schema):
         value: datetime.datetime
         maybe: float
@@ -427,13 +415,11 @@ def test_a_renderer_with_its_own_way_keeps_it(written: list[bool]) -> None:
     api = API(renderer=MsgspecRenderer())
     api.get("/", response=Two)(lambda: Tree(value=WHEN, maybe=INF))
     assert TestClient(api).get("/").json() == {"value": "2026-01-02T03:04:05.123456Z", "maybe": None}
-    written.clear()
     api = API(renderer=JSONRenderer())
     assert same(Two, Tree(value=WHEN, maybe=INF), api) == {"value": "2026-01-02T03:04:05.123Z", "maybe": INF}
-    assert written == [True]
 
 
-def test_random_schemas(written: list[bool]) -> None:
+def test_random_schemas() -> None:
     chosen = random.Random(3)
     leaves = [(kind, values) for kind, values in VALUES if values]
 
@@ -461,7 +447,6 @@ def test_random_schemas(written: list[bool]) -> None:
         schema = type("Any_", (Schema,), {"__annotations__": names})
         rows = [Tree(**{name: make() for name, (_, make) in zip(names, kinds, strict=True)}) for _ in range(2)]
         same(many(schema), rows)
-    assert written.count(True) > 60
 
 
 # the keys of many-to-many fields
@@ -486,7 +471,7 @@ def books() -> list[Book]:
 def ways(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     """How each answer was read: from rows, from objects or by ninja."""
     found: list[str] = []
-    ninja, plan = output_patch._ninja, views.plan
+    ninja, plan = output_patch._by_ninja, views.plan
 
     def by_ninja(*args: Any) -> Any:
         found.append("ninja")
@@ -497,7 +482,7 @@ def ways(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
             found.append("rows")
         return used
 
-    monkeypatch.setattr(output_patch, "_ninja", by_ninja)
+    monkeypatch.setattr(output_patch, "_by_ninja", by_ninja)
     monkeypatch.setattr(views, "plan", by_plan)
     yield found
 

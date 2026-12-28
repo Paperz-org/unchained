@@ -238,13 +238,13 @@ def books() -> list[Book]:
 def by_ninja(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
     """The answers left to ninja."""
     left: list[Any] = []
-    ninja = output_patch._ninja
+    ninja = output_patch._by_ninja
 
     def counted(*args: Any) -> Any:
         left.append(args)
         return ninja(*args)
 
-    monkeypatch.setattr(output_patch, "_ninja", counted)
+    monkeypatch.setattr(output_patch, "_by_ninja", counted)
     yield left
 
 
@@ -589,8 +589,8 @@ def test_numbers() -> None:
             direct, expected = answers(response, partial(list, [row]))
             assert repr(direct) == repr(expected)
     direct, expected = answers(Out, lambda: Measure(value=float("nan"), big=1))
-    assert repr(direct) == repr(expected)
-    assert "nan" in repr(direct)
+    assert direct == expected
+    assert direct[1] == {"value": None, "big": 1}  # JSON has no such number
 
 
 # objects made from rows

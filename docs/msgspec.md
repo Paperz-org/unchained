@@ -50,7 +50,7 @@ What differs from a schema:
 
 ## Everything else
 
-`MsgspecRenderer` writes the answers that have no schema too:
+pydantic writes every other answer. To have msgspec write all of them, with or without a schema, choose its renderer:
 
 ```python
 from unchained import Unchained
@@ -59,4 +59,5 @@ from unchained.renderers import MsgspecRenderer
 app = Unchained(renderer=MsgspecRenderer())
 ```
 
-In these answers, dates keep their microseconds and an infinite number becomes `null`.
+Schemas are still checked by pydantic. The JSON of both is the same but for a few types: a duration of an hour is
+`"PT1H"` with pydantic and `"PT3600S"` with msgspec, and bytes are text with pydantic, base64 with msgspec.

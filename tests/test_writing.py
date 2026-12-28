@@ -1,18 +1,16 @@
-"""pydantic writes what `json` writes, or leaves it."""
+"""Answers without a schema, as pydantic writes them."""
 
 import datetime
-import json
-import random
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum
 from typing import Any
 
 import pytest
+from django.utils.translation import gettext_lazy
 
-from unchained import API
-from unchained._writing import ordinary
-from unchained.routing import Encoder
+from unchained import API, Schema
 from unchained.testing import TestClient
 
 
@@ -20,79 +18,45 @@ class Number(IntEnum):
     ONE = 1
 
 
-class Word(StrEnum):
+class Word(Enum):
     A = "x"
 
 
-class Whole(int):
-    pass
+@dataclass
+class Point:
+    x: int
 
 
-class Names(dict[str, Any]):
-    pass
+class Named(Schema):
+    name: str
 
 
-USUAL: list[Any] = [
-    *(None, True, False, 0, -1, 2**64, -(2**70), 10**400, 1.5, 0.1, 1e16, 1e22, 1e-7, 5e-324, -0.0),
-    *(float("nan"), float("inf"), float("-inf"), "", "a", "\u00e9", "\u2028", "\x00\x1f\x7f", '"\\/', "None", 'None":'),
+VALUES: list[tuple[Any, str]] = [
+    ({"a": [1, 2.5, None, True, "\u00e9"]}, '{"a":[1,2.5,null,true,"\u00e9"]}'),
+    (datetime.datetime(2026, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.UTC), '"2026-01-02T03:04:05.123456Z"'),
+    (datetime.date(2026, 1, 2), '"2026-01-02"'),
+    (datetime.timedelta(hours=1), '"PT1H"'),
+    ([Decimal("1.50"), uuid.UUID(int=1)], '["1.50","00000000-0000-0000-0000-000000000001"]'),
+    ([Number.ONE, Word.A], '[1,"x"]'),
+    ([Point(1), Named(name="a")], '[{"x":1},{"name":"a"}]'),
+    ({"a": {1}, "b": b"c"}, '{"a":[1],"b":"c"}'),
+    ({1: "a"}, '{"1":"a"}'),
+    ([float("nan"), float("inf")], "[null,null]"),
+    (gettext_lazy("Yes"), '"Yes"'),
 ]
-OTHERS: list[Any] = [
-    *("\ud800", Number.ONE, Word.A, Whole(3), Names(a=1), datetime.date(2020, 1, 1), Decimal("1.0"), uuid.UUID(int=1)),
-    *({1}, frozenset("a"), b"a", bytearray(b"b"), b"\xff"),
-]
-KEYS: list[Any] = ["a", "\u00e9", "None", "", 1, 2**70, 1.5, 1e16, True, False]
-OTHER_KEYS: list[Any] = [None, float("nan"), float("inf"), float("-inf"), Number.ONE, Word.A, "\ud800"]
 
 
-def data(chosen: random.Random, depth: int, more: bool) -> Any:
-    kind = chosen.random()
-    if depth == 0 or kind < 0.4:
-        return chosen.choice(USUAL + OTHERS if more else USUAL)
-    inside = [data(chosen, depth - 1, more) for _ in range(chosen.randint(0, 3))]
-    if kind < 0.7:
-        return {chosen.choice(KEYS + OTHER_KEYS if more else KEYS): value for value in inside}
-    return tuple(inside) if kind < 0.8 else inside
-
-
-@pytest.mark.parametrize("more", [False, True])
-def test_the_values_of_json(more: bool) -> None:
-    chosen, count = random.Random(1), 0
-    for _ in range(20_000):
-        value = data(chosen, 3, more)
-        written = ordinary(value)
-        if written is not None:
-            count += 1
-            # nan is not equal to itself
-            assert repr(json.loads(written)) == repr(json.loads(Encoder().encode(value))), value
-    assert count > 5000
-
-
-def test_what_is_left_to_json() -> None:
-    inside: list[Any] = []
-    inside.append(inside)
-    values = [
-        Number.ONE,
-        Word.A,
-        Whole(3),
-        Names(a=1),
-        datetime.date(2020, 1, 1),
-        Decimal(1),
-        "\ud800",
-        b"\xff",
-        inside,
-    ]
-    assert [ordinary(value) for value in values] == [None] * len(values)
-    assert [ordinary({key: 1}) for key in OTHER_KEYS] == [None] * len(OTHER_KEYS)
-
-
-@pytest.mark.parametrize("response", [None, Any, dict, dict[str, Any]])
-@pytest.mark.parametrize("last", [1, datetime.date(2020, 1, 2)])
-def test_sets_and_bytes_are_written_next_to_anything(response: Any, last: Any) -> None:
+@pytest.mark.parametrize("response", [None, Any], ids=["not declared", "declared"])
+@pytest.mark.parametrize(("value", "expected"), VALUES, ids=range(len(VALUES)))
+def test_each_type(response: Any, value: Any, expected: str) -> None:
     api = API()
     options = {"response": response} if response else {}
-    api.get("/", **options)(lambda: {"a": {1}, "b": b"c", "last": last})
-    assert TestClient(api).get("/").json() == {"a": [1], "b": "c", "last": last if last == 1 else "2020-01-02"}
+    api.get("/", **options)(lambda: value)
+    assert TestClient(api).get("/").content.decode() == expected
 
 
-def test_keys_that_json_refuses_are_texts() -> None:
-    assert ordinary({(1, 2): 1, b"a": 2}) == b'{"1,2":1,"a":2}'
+def test_what_has_no_json_is_an_error() -> None:
+    api = API()
+    api.get("/")(lambda: {"a": object()})
+    with pytest.raises(ValueError, match="not JSON serializable"):
+        TestClient(api).get("/")

@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Annotated, Any, cast
 
@@ -14,6 +14,7 @@ import pytest
 from django.db.models import QuerySet
 from ninja.errors import ConfigError
 from ninja.streaming import JSONL
+from pydantic import Field
 
 from tests.shelf.models import Author, Book, Tag
 from unchained import API, Body, Depends, Form, Header, Query, Schema, Status, _structs, paginate
@@ -507,36 +508,44 @@ def test_the_renderer(books: list[Book]) -> None:
 
 
 @pytest.mark.patches
-def test_the_renderer_writes_declared_dictionaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pydantic would take twice as long, and check first what is in them."""
+def test_msgspec_writes_everything_once_chosen() -> None:
+    """Answers with a schema, without one, and streams: a duration tells who wrote it."""
+    hour = datetime.timedelta(hours=1)
+
+    class Lasting(Schema):
+        lasts: datetime.timedelta
+        more: dict[str, Any] | None = None
+
+    def stream() -> Any:
+        yield {"lasts": hour}
+
+    kinds: list[tuple[Any, Callable[[], Any]]] = [
+        (Any, lambda: {"lasts": hour, "more": None}),
+        (dict[str, Any], lambda: {"lasts": hour, "more": None}),
+        (Lasting, lambda: {"lasts": hour}),
+        (Lasting, lambda: Lasting(lasts=hour)),
+        (JSONL[Lasting], stream),
+    ]
+    for renderer, written in ((None, "PT1H"), (MsgspecRenderer(), "PT3600S")):
+        api = API(renderer=renderer) if renderer else API()
+        for number, (response, view) in enumerate(kinds):
+            api.get(f"/{number}", response=response)(view)
+        client = TestClient(api)
+        for number in range(len(kinds)):
+            assert json.loads(client.get(f"/{number}").content) == {"lasts": written, "more": None}, number
+
+
+def test_the_options_of_a_route_with_msgspec() -> None:
+    class Kept(Schema):
+        name: str | None = Field(None, serialization_alias="called")
+        more: dict[str, Any] = Field({})
+
     api = API(renderer=MsgspecRenderer())
-    moment = datetime.datetime(2026, 1, 1, 1, 1, 1, 123456, tzinfo=datetime.UTC)
-    given: dict[str, Any] = {
-        "plain": {"a": [1, 2.5, None, "\u00e9"], "far": float("inf")},
-        "dates": {"at": moment, "price": Decimal("1.50")},
-        "objects": {"one": Named(1, "a"), "schema": NamedSchema(id=1, name="b")},
-    }
-
-    @api.get("/declared/{name}")
-    def declared(name: str) -> dict[str, Any]:
-        return given[name]  # type: ignore[no-any-return]
-
-    @api.get("/free/{name}")
-    def free(name: str) -> Any:
-        return given[name]
-
+    api.get("/schema", response=Kept, exclude_none=True)(lambda: {"more": {"a": 1}})
+    api.get("/inside", response=dict[str, Any], by_alias=True)(lambda: {"one": Kept(name="a", more={})})
     client = TestClient(api)
-    written = []
-    ordinary = MsgspecRenderer.ordinary
-
-    def seen(self: MsgspecRenderer, data: Any) -> bytes | None:
-        written.append(ordinary(self, data) is not None)
-        return ordinary(self, data)
-
-    monkeypatch.setattr(MsgspecRenderer, "ordinary", seen)
-    for name in ("plain", "dates", "objects"):
-        assert client.get(f"/declared/{name}").content == client.get(f"/free/{name}").content
-    assert written == [True, True, False]  # a schema is for pydantic
+    assert client.get("/schema").json() == {"more": {"a": 1}}
+    assert client.get("/inside").json() == {"one": {"called": "a", "more": {}}}
 
 
 def test_msgspec_is_optional() -> None:

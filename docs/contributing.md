@@ -18,7 +18,7 @@ Where things are:
 | `settings.py`, `context.py` | Where settings come from; the app, state and settings dependencies |
 | `cli.py` | The commands |
 | `_patches/` | What is replaced in Django, ninja, asgiref and nanodjango, by library: [the list](patches.md) |
-| `_rows.py`, `_structs.py`, `_writing.py` | Lists answered from rows, msgspec's structs, ordinary data as JSON |
+| `_answers/`, `_structs.py` | How answers are read and written, msgspec's structs |
 | `asyncdb/` | Django's ORM on async drivers. It imports nothing from the rest, to become a project of its own |
 
 `tests/test_docs.py` runs the examples of these pages and checks what `curl` answers. `tests/test_shop.py` runs

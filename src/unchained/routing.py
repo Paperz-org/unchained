@@ -20,11 +20,11 @@ from ninja.openapi.schema import OpenAPISchema
 from ninja.renderers import JSONRenderer
 from ninja.responses import NinjaJSONEncoder
 from ninja.throttling import BaseThrottle
+from pydantic_core import to_json
 
 from . import _patches
 from . import _structs as structs
 from ._answers import views as answers
-from ._writing import ordinary
 from .docs import UnchainedSwagger
 from .injection import Call, View, injectable
 
@@ -165,15 +165,14 @@ _encoder = Encoder()
 
 
 class Renderer(JSONRenderer):
+    """JSON written by pydantic, unless a class of one's own has an encoder or options for `json`."""
+
     encoder_class = Encoder
 
     def render(self, request: HttpRequest, data: Any, *, response_status: int) -> Any:
         if self.json_dumps_params or self.encoder_class is not Encoder:
             return super().render(request, data, response_status=response_status)
-        return ordinary(data) or _encoder.encode(data)  # `json.dumps` makes one each time
-
-    #: what a class that changes `render` no longer has as such
-    usual_render = render
+        return to_json(data, by_alias=False, inf_nan_mode="null", fallback=_encoder.default)
 
 
 @cache

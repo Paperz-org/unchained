@@ -4,68 +4,65 @@ Answers become JSON in one go: what is in them, then what pydantic or msgspec ma
 ninja calls Python code for each object, then makes dictionaries, then JSON.
 """
 
-import json
 import sys
+from contextlib import suppress
 from functools import cache
-from typing import Any
+from typing import Annotated, Any
 
 from django.db.models import Model, QuerySet
 from django.http import HttpResponse
 from ninja import NinjaAPI
 from ninja.constants import NOT_SET
-from ninja.operation import Operation
-from ninja.renderers import JSONRenderer
-from ninja.responses import NinjaJSONEncoder, Status
+from ninja.operation import Operation, ResponseObject
+from ninja.responses import Status
+from ninja.streaming import _serialize_item
+from pydantic import BaseModel, TypeAdapter
 
 from ..._answers.plans import Rows, dictionaries
 from ..._answers.schemas import Writer, of_data, of_objects, of_page, of_values
-from ..._answers.values import written
 from ..._answers.views import Page
 from ..._structs import write
-from ..._writing import ordinary
-from ...routing import Encoder
+from ...routing import Encoder, Renderer
 
 _ninja: Any = Operation._result_to_response
-_ninja_item: Any = Operation._validate_stream_item
-#: as ninja writes the items of a stream, which makes an encoder for each
-_item_encoder = NinjaJSONEncoder()
-#: What tells the encoders that write as Django does
-_USUAL = (Encoder.default, NinjaJSONEncoder.default)
+_fallback = Encoder().default
+_OPTIONS = ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none")
 
 
 @cache
-def _is_usual(api: Any, renderer: Any) -> bool:
-    """Whether the API writes JSON as `json` does, but for the types it doesn't know."""
-    encoder = getattr(renderer, "encoder_class", object)
-    return (
-        api.create_response is NinjaAPI.create_response
-        and (
-            renderer.render in (JSONRenderer.render, getattr(renderer, "usual_render", None))
-            or getattr(renderer.render, "direct", False)
-        )
-        and all(
-            getattr(encoder, name) is getattr(json.JSONEncoder, name) for name in ("__init__", "encode", "iterencode")
-        )
+def _is_known(api: Any, renderer: Any) -> bool:
+    """Whether pydantic or msgspec writes the answers of an API: another renderer has its own way."""
+    render = renderer.render
+    return api.create_response is NinjaAPI.create_response and (
+        render is Renderer.render or getattr(render, "is_known", False)
     )
 
 
-def _writes_json(api: Any, temporal_response: HttpResponse) -> bool:
+def _writes_json(api: Any, charset: str = "utf-8") -> bool:
     renderer: Any = api.renderer
-    usual: Any = _is_usual  # its arguments are classes, which mypy finds not hashable
-    return usual(type(api), type(renderer)) and not renderer.json_dumps_params and temporal_response.charset == "utf-8"
+    known: Any = _is_known  # its arguments are classes, which mypy finds not hashable
+    return (
+        known(type(api), type(renderer))
+        and renderer.encoder_class is Encoder
+        and not renderer.json_dumps_params
+        and charset == "utf-8"
+    )
 
 
-def _written(renderer: Any, writer: Writer, valid: Any, options: dict[str, Any]) -> Any:
-    """The JSON that needs no encoder, or None."""
-    if getattr(renderer.render, "direct", False):  # it has its own way for the rest
-        if writer.is_native:
-            return writer.serializer.to_json(valid, **options)
-        return renderer.ordinary(valid) if writer.is_loose else None
-    if not writer.is_native and renderer.encoder_class.default not in _USUAL:
-        return None
-    if writer.is_loose:
-        return ordinary(valid)
-    return written(writer.as_json, valid, options) if writer.as_json else None
+@cache
+def _by_ninja(model: Any) -> Writer:
+    """For what only ninja's code can read."""
+    field: Any = model.model_fields["response"]
+    kind: Any = field.annotation
+    is_schema = not field.metadata and isinstance(kind, type) and issubclass(kind, BaseModel)
+
+    def validate(value: Any, context: Any) -> Any:
+        if is_schema and isinstance(value, kind):
+            return value
+        return model.model_validate(ResponseObject(value), context=context).response
+
+    annotated: Any = Annotated
+    return Writer(None, validate, TypeAdapter(annotated[kind, field]).serializer, False)
 
 
 def _asked(self: Operation, result: Any) -> tuple[Any, int, Any]:
@@ -120,57 +117,47 @@ def _read(result: Any, model: Any, makes_objects: bool) -> tuple[Any, Writer] | 
     return (result, writer) if writer else None
 
 
+def _made(self: Any, request: Any, value: Any, writer: Writer, context: dict[str, Any], is_known: bool) -> Any:
+    """The JSON, by pydantic or by msgspec when the API is set to it; or the values, when they are for ninja to write."""
+    if writer.plan:
+        value = dictionaries(value, writer.plan)
+    valid = writer.validate(value, context=context)
+    options = {name: getattr(self, name) for name in _OPTIONS}
+    renderer = self.api.renderer
+    if is_known and type(renderer).render is Renderer.render:
+        return writer.serializer.to_json(valid, **options, context=context, fallback=_fallback)
+    if not (is_known and writer.is_loose and not any(options.values())):  # else msgspec takes it as it is
+        valid = writer.serializer.to_python(valid, **options, context=context)
+    return renderer.render(request, valid, response_status=context["response_status"]) if is_known else valid
+
+
+def _found(self: Any, request: Any, value: Any, status: int, model: Any, is_known: bool) -> Any:
+    context = {"request": request, "response_status": status}
+    if found := _read(value, model, self.exclude_defaults):  # a dictionary does not know its defaults
+        # a wrong value, for pydantic too, has the error of ninja's code
+        with suppress(AttributeError, ValueError):
+            return _made(self, request, *found, context, is_known)
+    return _made(self, request, value, _by_ninja(model), context, is_known)
+
+
 def _item(self: Any, item: Any, request: Any) -> str:
     """The JSON of an item in a stream."""
-    model = self.stream_item_model
-    if found := _read(item, model, self.exclude_defaults):
-        value, writer = found
-        context = {"request": request, "response_status": 200}
-        try:
-            if writer.plan:
-                value = dictionaries(value, writer.plan)
-            valid = writer.validate(value, context=context)
-            data = writer.serializer.to_python(valid, **_options(self, context))
-        except (AttributeError, ValueError):
-            return str(_ninja_item(self, item, request))
-        return _item_encoder.encode(data)
-    return str(_ninja_item(self, item, request))
-
-
-def _options(operation: Any, context: dict[str, Any]) -> dict[str, Any]:
-    names = ("by_alias", "exclude_unset", "exclude_defaults", "exclude_none")
-    return {**{name: getattr(operation, name) for name in names}, "context": context}
+    is_known = _writes_json(self.api)
+    made = _found(self, request, item, 200, self.stream_item_model, is_known)
+    return made.decode() if is_known else _serialize_item(made)
 
 
 def _answer(self: Operation, request: Any, result: Any, temporal_response: HttpResponse) -> Any:
     value, status, model = _asked(self, result)
     if model is NOT_SET or model is None:
         return _ninja(self, request, result, temporal_response)
-    is_json = _writes_json(self.api, temporal_response)
-    if is_json and "msgspec" in sys.modules and (content := write(model, value)) is not None:
-        temporal_response.status_code = status
-        temporal_response.content = content
-        return temporal_response
-    found = _read(value, model, self.exclude_defaults)  # a dictionary does not know its defaults
-    if not found:
-        return _ninja(self, request, result, temporal_response)
-    value, writer = found
-    context = {"request": request, "response_status": status}
-    options = _options(self, context)
-    data: Any = None
-    try:
-        if writer.plan:
-            value = dictionaries(value, writer.plan)
-        valid = writer.validate(value, context=context)
-        content = _written(self.api.renderer, writer, valid, options) if is_json else None
-        if content is None:
-            data = writer.serializer.to_python(valid, **options)
-    except (AttributeError, ValueError):  # those of pydantic are values that are wrong too
-        # ninja's error is the one that is known
-        return _ninja(self, request, result, temporal_response)
-    temporal_response.status_code = status
+    is_known = _writes_json(self.api, temporal_response.charset)
+    content = write(model, value) if is_known and "msgspec" in sys.modules else None
     if content is None:
-        return self.api.create_response(request, data, temporal_response=temporal_response)
+        content = _found(self, request, value, status, model, is_known)
+    temporal_response.status_code = status
+    if not is_known:
+        return self.api.create_response(request, content, temporal_response=temporal_response)
     temporal_response.content = content
     return temporal_response
 

@@ -160,13 +160,13 @@ def author() -> Author:
 def left(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
     """What is left to ninja."""
     found: list[Any] = []
-    for name in ("_ninja", "_ninja_item"):
+    by_ninja = output._by_ninja
 
-        def counted(*args: Any, of: Any = getattr(output, name)) -> Any:
-            found.append(args)
-            return of(*args)
+    def counted(model: Any) -> Any:
+        found.append(model)
+        return by_ninja(model)
 
-        monkeypatch.setattr(output, name, counted)
+    monkeypatch.setattr(output, "_by_ninja", counted)
     yield found
 
 
@@ -254,7 +254,7 @@ def test_a_stream_of_objects(left: list[Any], author: Author) -> None:
 
     found, is_direct = both(api, left)
     assert is_direct
-    assert found[1] == b'{"title": "\\u00e9", "author": {"name": "Ann"}}\n'
+    assert found[1] == '{"title":"é","author":{"name":"Ann"}}\n'.encode()
 
 
 def test_a_stream_that_fails(left: list[Any]) -> None:
