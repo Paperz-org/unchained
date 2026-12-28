@@ -69,7 +69,7 @@ OPTIONAL = (
             "django.db.models.sql.query.Query.add_q",
             "django.db.models.query.QuerySet.get",
             "django.db.models.query.QuerySet.first",
-            "django.db.models.options.Options._expire_cache",
+            "django.db.models.options.Options._expire_cache",  # a shape is forgotten when a model changes
             "django.db.models.query_utils.RegisterLookupMixin._clear_cached_class_lookups",
         ),
         "What a query means and its text are worked out again each time, while only its values change.",
@@ -81,7 +81,13 @@ OPTIONAL = (
     ),
     Patch(
         "django.models",
-        ("django.db.models.base.Model.from_db", "django.db.models.base.Model.__init__"),
+        (
+            "django.db.models.base.Model.from_db",
+            "django.db.models.base.Model.__init__",
+            "django.db.models.base.ModelBase.__setattr__",  # what is known of a model is forgotten when it changes
+            "django.db.models.base.ModelBase.__delattr__",
+            "django.db.models.options.Options._expire_cache",
+        ),
         "An object goes through all that `Model(...)` accepts, even with only the values of its columns.",
         recent=("django.db.models.base.ModelState.__del__",),
     ),

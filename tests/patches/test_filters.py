@@ -13,6 +13,7 @@ from django.db.models.sql.where import WhereNode
 from django.test.utils import register_lookup
 
 from tests.shelf.models import Author, Book, Tag
+from unchained._keeping import UpToSize
 from unchained._patches.django import queries as queries_patch
 
 ONE, TWO = Book(id=uuid.UUID(int=1)), Book(id=uuid.UUID(int=2))
@@ -20,8 +21,8 @@ DAY = datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC)
 
 
 @pytest.fixture(autouse=True)
-def described(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[Any, Any]]:
-    found: dict[Any, Any] = {}
+def described(monkeypatch: pytest.MonkeyPatch) -> Iterator[UpToSize]:
+    found = UpToSize(1_000_000)
     monkeypatch.setattr(queries_patch, "_prepared", found)
     yield found
 
@@ -214,11 +215,12 @@ def test_a_new_comparison_is_seen(described: Any) -> None:
     assert len(described) == 1
 
 
-def test_the_oldest_ones_leave(monkeypatch: pytest.MonkeyPatch, described: Any) -> None:
-    monkeypatch.setattr(queries_patch, "MOST", 2)
+def test_what_is_not_used_leaves(described: Any) -> None:
+    same(User.objects.all(), Q(first_name="1"))
+    described.most = 2.5 * described.size
     for name in ("id", "username", "email"):
         same(User.objects.all(), Q(**{name: "1"}))
-    assert [key[-1][-1][-1][0][0] for key in described] == ["username", "email"]
+    assert [key[-1][-1][-1][-1][0][0] for key in described] == ["username", "email"]
 
 
 @pytest.mark.django_db
@@ -233,7 +235,7 @@ def test_related_objects_are_found_with_it(monkeypatch: pytest.MonkeyPatch, desc
 
     expected = [[[f"{number} {n}" for n in range(number)]] for number in range(3)]
     assert names() == expected
-    asked = {key[-1][-1][-1][0][0] for key, kept in described.items() if kept and key[0] == "filter"}
+    asked = {key[-1][-1][-1][-1][0][0] for key, kept in described.items() if kept and key[0] == "filter"}
     assert {"author__in", "book__in"} <= asked
     monkeypatch.setattr(queries_patch, "_django_filter", None)  # all is known by now
     assert names() == expected

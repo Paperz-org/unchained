@@ -1,7 +1,16 @@
 """
 What `prefetch_related` found stays a list until some code asks for its manager.
 
-Django makes a manager and a query for each object, only to keep the list in them.
+What Django does: `prefetch_one_level` reads all the related objects at once, then makes a manager and a queryset for
+each object, and puts its related objects in them.
+
+Why we change it: an answer only reads the list. The manager and the queryset are most of the time of a prefetch.
+
+How: Django is told that the objects go in a list, as with `to_attr`. The cache of the object makes the queryset of a
+relation, with the code of Django, the first time something reads it: `author.book_set.all()`.
+
+What it costs: `_prefetched_objects_cache` is another class of dictionary. A manager or a queryset with code of its own is
+made at once, as by Django, since that code can depend on the moment: these relations gain nothing.
 """
 
 from collections.abc import Iterator
@@ -10,6 +19,10 @@ from typing import Any
 
 from django.db.models import query
 from django.db.models.fields.related_descriptors import ReverseManyToOneDescriptor
+from django.db.models.manager import BaseManager
+
+from ..._keeping import with_its_class
+from .queries import is_usual, keeps
 
 _query: Any = query  # its stubs lack what is used here
 _django = _query.prefetch_one_level
@@ -153,22 +166,41 @@ class _Lookup:
         return self.lookup.get_current_to_attr(level) if self.asking.single else (_LIST, True)
 
 
-def _prefetch(instances: Any, prefetcher: Any, lookup: Any, level: int) -> Any:
-    attribute, is_list = lookup.get_current_to_attr(level)
-    kind: Any = type(instances[0]) if instances else None
-    relation = None if is_list else getattr(kind, attribute, None)
-    # a model with its own `__setattr__` would see the list
-    if not (
+@with_its_class
+def _is_usual_manager(kind: Any) -> bool:
+    return keeps(kind, BaseManager) and is_usual(kind._queryset_class)
+
+
+def _can_wait(relation: Any, prefetcher: Any, queryset: Any) -> bool:
+    """
+    Whether the manager of a relation can be made later: when that only runs code of Django.
+
+    Code of the project may depend on the moment, as a manager that only shows the objects of the current customer.
+    """
+    return (
         isinstance(relation, ReverseManyToOneDescriptor)
         and hasattr(prefetcher, "get_prefetch_querysets")
-        and kind.__setattr__ is object.__setattr__
+        and _is_usual_manager(type(prefetcher).__mro__[1])  # the first is made by Django, for this relation
+        and (queryset is None or is_usual(type(queryset)))
+    )
+
+
+def _prefetch(instances: Any, prefetcher: Any, lookup: Any, level: int) -> Any:
+    """In place of `prefetch_one_level`, which is called for each relation of `prefetch_related`."""
+    attribute, is_list = lookup.get_current_to_attr(level)
+    kind: Any = type(instances[0]) if instances else None
+    is_last = len(lookup.prefetch_through.split("__")) - 1 == level
+    queryset = lookup.queryset if is_last else None
+    # a model with its own `__setattr__` would see the list
+    if (
+        is_list
+        or kind.__setattr__ is not object.__setattr__
+        or not _can_wait(getattr(kind, attribute, None), prefetcher, queryset)
     ):
         return _django(instances, prefetcher, lookup, level)
     asking = _Asking(prefetcher)
     result = _django(instances, asking, _Lookup(lookup, asking), level)
     if not asking.single:
-        is_last = len(lookup.prefetch_through.split("__")) - 1 == level
-        queryset = lookup.queryset if is_last else None
         for instance in instances:
             attributes = vars(instance)
             # none left for one that is there twice
