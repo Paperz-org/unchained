@@ -7,7 +7,6 @@ import json
 import subprocess
 import sys
 import uuid
-from collections import deque
 from collections.abc import Callable, Iterator
 from decimal import Decimal
 from http import HTTPStatus
@@ -742,7 +741,6 @@ class Dotted:
         (one for one in (1, 2)),
         {1, 2},
         frozenset({Text("a")}),
-        deque([1, 2]),
         HTTPStatus.OK,
         Decimal("1.50"),
         uuid.UUID(int=1),

@@ -799,8 +799,6 @@ async def test_a_statement_with_no_rows_and_several_at_once() -> None:
 
 @pytest.mark.parametrize("day", ["infinity", "-infinity", "20000-01-01 00:00+00"])
 async def test_a_date_that_python_does_not_have(day: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(connections["default"].settings_dict, "TIME_ZONE", "Europe/Paris")
-
     def ask(cursor: Any) -> Any:
         used: Any = cursor.db
         vars(used).update(timezone=PARIS, timezone_name="Europe/Paris")
@@ -814,7 +812,9 @@ async def test_a_date_that_python_does_not_have(day: str, monkeypatch: pytest.Mo
         finally:
             vars(used).update(timezone=UTC, timezone_name="UTC")
 
-    await same(ask)
+    with monkeypatch.context() as patched:  # not for what comes next: a thread may be new, with its own connection
+        patched.setitem(connections["default"].settings_dict, "TIME_ZONE", "Europe/Paris")
+        await same(ask)
     assert "datetime.timezone.utc" in await same(  # it is back
         lambda cursor: [cursor.execute("select %s::timestamptz", [WHEN]), cursor.fetchall()][1]
     )
