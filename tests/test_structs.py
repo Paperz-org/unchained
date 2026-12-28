@@ -1,22 +1,30 @@
 """Views that use `msgspec.Struct`: what they answer is what the same views answer with a Schema."""
 
+import dataclasses
 import datetime
+import ipaddress
 import json
 import subprocess
 import sys
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from decimal import Decimal
+from http import HTTPStatus
+from types import GeneratorType
 from typing import Annotated, Any, cast
 
 import msgspec
 import pytest
 from django.db.models import QuerySet
+from django.utils.html import format_html
+from django.utils.safestring import mark_safe
+from django.utils.translation import gettext_lazy
 from ninja.errors import ConfigError
 from ninja.streaming import JSONL
 from pydantic import Field
 
-from tests.shelf.models import Author, Book, Tag
+from tests.shelf.models import Author, Book, Scan, Tag
 from unchained import API, Body, Depends, Form, Header, Query, Schema, Status, _structs, paginate
 from unchained.renderers import MsgspecRenderer
 from unchained.testing import TestClient
@@ -508,8 +516,8 @@ def test_the_renderer(books: list[Book]) -> None:
 
 
 @pytest.mark.patches
-def test_msgspec_writes_everything_once_chosen() -> None:
-    """Answers with a schema, without one, and streams: a duration tells who wrote it."""
+def test_msgspec_writes_what_has_no_schema_once_chosen() -> None:
+    """All but what has a schema, which is written by pydantic: a duration tells who wrote it."""
     hour = datetime.timedelta(hours=1)
 
     class Lasting(Schema):
@@ -526,12 +534,13 @@ def test_msgspec_writes_everything_once_chosen() -> None:
         (Lasting, lambda: Lasting(lasts=hour)),
         (JSONL[Lasting], stream),
     ]
-    for renderer, written in ((None, "PT1H"), (MsgspecRenderer(), "PT3600S")):
+    for renderer, loose in ((None, "PT1H"), (MsgspecRenderer(), "PT3600S")):
         api = API(renderer=renderer) if renderer else API()
         for number, (response, view) in enumerate(kinds):
             api.get(f"/{number}", response=response)(view)
         client = TestClient(api)
         for number in range(len(kinds)):
+            written = loose if number < 2 else "PT1H"
             assert json.loads(client.get(f"/{number}").content) == {"lasts": written, "more": None}, number
 
 
@@ -567,3 +576,194 @@ def view(item: Item) -> Item:
 assert TestClient(api).post("/", json={"name": "a"}).json() == {"name": "a"}
 """
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def returning(value: Any) -> Any:
+    return lambda: value
+
+
+class Kept(msgspec.Struct):
+    name: str
+
+
+class Secret(Kept):
+    secret: str = "hidden"
+
+
+@dataclasses.dataclass
+class Around:
+    inside: Kept
+
+
+class Holding(msgspec.Struct, rename="camel"):
+    one: Kept
+    many: list[Kept] = []
+    maybe: Kept | None = None
+    named: dict[str, Kept] = {}
+    held_by: Around | None = None
+    by_number: dict[int, Kept] = {}
+    at: datetime.datetime | None = None
+    price: Decimal | None = None
+    raw: bytes = b"a"
+
+
+@pytest.mark.parametrize("renderer", [None, MsgspecRenderer], ids=["pydantic", "msgspec"])
+@pytest.mark.parametrize("is_enveloped", [False, True])
+def test_only_what_is_declared_is_sent(renderer: Any, is_enveloped: bool) -> None:
+    """An object of a subclass has more fields, wherever it is in the answer."""
+    secret, plain = Secret("a"), {"name": "a"}
+    more: dict[str, Any] = {"at": datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC), "price": Decimal("1.50")}
+    holding = Holding(secret, [secret], secret, {"k": secret}, Around(secret), {1: secret}, **more)
+    whole = {
+        "one": plain,
+        "many": [plain],
+        "maybe": plain,
+        "named": {"k": plain},
+        "heldBy": {"inside": plain},
+        "byNumber": {"1": plain},
+        "at": "2026-01-01T00:00:00Z",
+        "price": "1.50",
+        "raw": "YQ==",
+    }
+    cases: list[tuple[Any, Any, Any]] = [
+        (Kept, secret, plain),
+        (list[Kept], [secret, Kept("a")], [plain, plain]),
+        (Holding, holding, whole),
+        (list[Holding], [holding], [whole]),
+    ]
+    for response, value, expected in cases:
+        api = API(renderer=renderer()) if renderer else API()
+        api.get("/", response=response)(returning(value))
+        if is_enveloped:
+            usual: Any = api.create_response
+            api.create_response = lambda request, data, usual=usual, **more: usual(  # type: ignore[method-assign]
+                request, {"data": data}, **more
+            )
+            expected = {"data": expected}
+        assert TestClient(api).get("/").json() == expected
+
+
+class Sent(msgspec.Struct):
+    name: str
+
+
+class SentSchema(Schema):
+    name: str
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"{",
+        b'{"name": 1}',
+        b'{"name": "\xff"}',
+        b'{"name": "a", "more": "\xff"}',
+        b'{"name": "a", "more": ' + b"[" * 100_000,
+        b'{"name": "a", "more": ' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        b'{"name": ' + b'{"a":' * 100_000,
+        b"\x00",
+    ],
+    ids=range(9),
+)
+def test_a_wrong_body_is_the_fault_of_the_client(body: bytes) -> None:
+    """Whatever stops the parser."""
+    api = API()
+
+    @api.post("/struct")
+    def struct(thing: Sent) -> str:
+        return thing.name
+
+    @api.post("/schema")
+    def schema(thing: SentSchema) -> str:
+        return thing.name
+
+    client: Any = TestClient(api)
+    found = [client.post(f"/{path}", data=body, content_type="application/json") for path in ("struct", "schema")]
+    assert found[0].status_code == found[1].status_code
+    assert found[0].status_code in (400, 422)
+
+
+def test_a_struct_reads_what_a_schema_does() -> None:
+    """Files, methods and related objects: what ninja gives to pydantic."""
+
+    class ScanStruct(msgspec.Struct):
+        image: str | None
+        label: str
+        get_deferred_fields: set[str]  # a method
+
+    class ScanSchema(Schema):
+        image: str | None
+        label: str
+        get_deferred_fields: set[str]
+
+    for value in (Scan(image="a.png", label="b"), Scan(label="b")):
+        found = []
+        for kind in (ScanStruct, ScanSchema):
+            api = API()
+            api.get("/one", response=kind)(returning(value))
+            api.get("/many", response=list[kind])(returning([value]))  # type: ignore[valid-type]
+            client = TestClient(api)
+            found.append((client.get("/one").json(), client.get("/many").json()))
+        assert found[0] == found[1]
+
+
+class Text(str):
+    __slots__ = ()
+
+
+class Number(int):
+    pass
+
+
+@dataclasses.dataclass
+class Dotted:
+    x: Any
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        mark_safe("<b>"),
+        format_html("<b>{}</b>", 1),
+        gettext_lazy("yes"),
+        Text("a"),
+        Number(1),
+        type("Real", (float,), {})(1.5),
+        type("Raw", (bytes,), {})(b"a"),
+        type("Many", (list,), {})([Text("a")]),
+        type("Named", (dict,), {})({"a": Number(1)}),
+        {Text("a"): 1},
+        {Number(1): 1},
+        Dotted(Dotted(Text("a"))),
+        NamedSchema(id=1, name="a"),
+        [NamedSchema(id=1, name="a")],
+        (one for one in (1, 2)),
+        {1, 2},
+        frozenset({Text("a")}),
+        deque([1, 2]),
+        HTTPStatus.OK,
+        Decimal("1.50"),
+        uuid.UUID(int=1),
+        datetime.datetime(2026, 1, 1, 1, 1, tzinfo=datetime.UTC),
+        datetime.date(2026, 1, 1),
+        ipaddress.ip_address("127.0.0.1"),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_msgspec_writes_all_that_the_usual_renderer_does(value: Any) -> None:
+    given = [*value] if isinstance(value, GeneratorType) else None
+    found = []
+    for renderer in (None, MsgspecRenderer()):
+        api = API(renderer=renderer) if renderer else API()
+        api.get("/")(lambda: {"value": (one for one in given) if given else value})
+        found.append(TestClient(api).get("/").json())
+    assert found[0] == found[1]
+
+
+@pytest.mark.parametrize("key", [None, True])
+def test_a_key_that_msgspec_does_not_write(key: Any) -> None:
+    api = API(renderer=MsgspecRenderer())
+    api.get("/")(lambda: {key: 1})
+    with pytest.raises(TypeError, match="cannot be the key"):
+        TestClient(api).get("/")

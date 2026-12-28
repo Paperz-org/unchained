@@ -47,10 +47,16 @@ What differs from a schema:
 - Only the first error of a body is reported.
 - A struct is for JSON. For a query, a form, headers or cookies, use a `Schema`.
 - `by_alias` and `exclude_...` do not apply: a struct has `rename` and `omit_defaults`.
+- The values of a struct that you made are not checked when it is answered: `Item(name=3, price=1.0)` is sent with
+  `"name": 3`. What comes from Django or from a dictionary is checked.
 
-## Everything else
+Only the declared fields are sent, as with a schema. If a class in the answer has subclasses, the structs that you made are
+copied to leave other fields out, which takes longer. `__post_init__` then runs a second time.
 
-pydantic writes every other answer. To have msgspec write all of them, with or without a schema, choose its renderer:
+## Values without a schema
+
+pydantic writes every other answer. msgspec is about twice as fast for large values without a schema: a `dict`, `Any`,
+or an answer that is not declared. To have it write them, choose its renderer:
 
 ```python
 from unchained import Unchained
@@ -59,5 +65,25 @@ from unchained.renderers import MsgspecRenderer
 app = Unchained(renderer=MsgspecRenderer())
 ```
 
-Schemas are still checked by pydantic. The JSON of both is the same but for a few types: a duration of an hour is
-`"PT1H"` with pydantic and `"PT3600S"` with msgspec, and bytes are text with pydantic, base64 with msgspec.
+Who writes an answer depends on what is declared:
+
+| Declared | By default | With `MsgspecRenderer` |
+|---|---|---|
+| a struct | msgspec | msgspec |
+| a `Schema` | pydantic | pydantic |
+| `dict`, `Any`, nothing | pydantic | msgspec |
+
+A schema is always written by pydantic, so its serializers and its options work the same with both.
+
+The two write a few types in another way:
+
+| Value | pydantic | msgspec |
+|---|---|---|
+| a duration of an hour | `"PT1H"` | `"PT3600S"` |
+| the bytes `b"a"` | `"a"` | `"YQ=="` |
+
+What msgspec does not know is turned into plain values by pydantic first: schemas, translated texts, subclasses of
+`str` or `int`. Two things are errors:
+
+- `None` or a boolean as the key of a dictionary, with msgspec.
+- Half of a surrogate pair in a text, such as `"\ud800"`, with both. JSON sent by a client can have one.
