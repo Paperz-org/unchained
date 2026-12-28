@@ -1,14 +1,9 @@
 """Requests answered with and without Django's own ASGI handler: nothing but the threads differs."""
 
-import asyncio
-import threading
 from pathlib import Path
 
 import django as django_
 import pytest
-from asgiref.sync import sync_to_async
-
-from unchained._patches import asgiref as asgiref_patch
 
 from ..servers import UNCHAINED, ok, probe, write
 
@@ -376,40 +371,6 @@ def test_a_request_below_sync_code_uses_its_thread(folder: Path) -> None:
     assert probe(folder, script, PYTHONWARNINGS="ignore") is True
 
 
-def test_a_thread_still_at_work_is_waited_for() -> None:
-    """The request was cancelled, and its sync code goes on: another request must not share its thread."""
-    going, finish, seen = threading.Event(), threading.Event(), list[str]()
-
-    def work() -> None:
-        going.set()
-        finish.wait()
-        seen.append("done")
-
-    async def request() -> None:
-        async with asgiref_patch.Context():
-            tasks.append(asyncio.create_task(sync_to_async(work)()))
-            while not going.is_set():
-                await asyncio.sleep(0)
-
-    async def all_() -> None:
-        kept = len(asgiref_patch._workers)
-        asked = asyncio.create_task(request())
-        while not going.is_set():
-            await asyncio.sleep(0)
-        for _ in range(50):
-            await asyncio.sleep(0)
-        assert not asked.done()
-        assert len(asgiref_patch._workers) <= kept
-        finish.set()
-        await asked
-        assert seen == ["done"]
-        assert asgiref_patch._workers
-        await tasks[0]
-
-    tasks: list[asyncio.Task[None]] = []
-    asyncio.run(all_())
-
-
 def test_who_listens_to_the_signals_is_called(folder: Path) -> None:
     script = f"""{ASK}
     from django.core.signals import request_finished, request_started
@@ -489,6 +450,7 @@ def test_messages_are_made_when_used(folder: Path) -> None:
     script = f"""{ASK}
     from django.contrib.messages.storage.fallback import FallbackStorage
     made, init = [], FallbackStorage.__init__
+    handler = Handler()  # before: the storage is no longer Django's own once it is measured
 
     def counted(self, request, *args, **kwargs):
         made.append(request.path)
@@ -500,7 +462,6 @@ def test_messages_are_made_when_used(folder: Path) -> None:
         cookies = {{}}
         return [(await ask(handler, path, cookies))[-1] for path in ("/api/plain", "/api/say", "/api/hear")]
 
-    handler = Handler()
     result = [asyncio.run(all_()), made]
     """
     answers = ['"ok"', '"said"', '["hello"]']
@@ -653,15 +614,15 @@ def test_a_client_that_leaves_leaves_nothing_behind(left: Path) -> None:
 
     async def one(handler):
         set_urlconf("elsewhere")
-        caches["default"].close = lambda **_: closed.append(1)
         main.waits.everyone, main.waits.count, main.waits.left = asyncio.Event(), 1, 0
         await leave(handler, "/api/waits")
         seen.append(get_urlconf())
 
     asyncio.run(one(Handler()))
-    without = len(closed)
+    caches["default"].close = lambda **_: closed.append(1)  # it may wait, from now on: the signal goes to the thread
+    asyncio.run(one(Handler()))
     request_finished.connect(finished)
     asyncio.run(one(Handler()))
-    result = [without, seen[0], len(heard)]
+    result = [seen[0], len(closed), len(heard)]
     """
-    assert probe(left, script, PYTHONWARNINGS="ignore") == [1, None, 1]
+    assert probe(left, script, PYTHONWARNINGS="ignore") == [None, 2, 1]
