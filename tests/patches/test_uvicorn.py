@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 import pytest
-from uvicorn.logging import AccessFormatter
+from uvicorn.logging import AccessFormatter, ColourizedFormatter
 
 from unchained._patches import uvicorn as patch
 
@@ -44,3 +44,56 @@ def test_the_same_lines(monkeypatch: pytest.MonkeyPatch, form: tuple[str, Any], 
         assert {**vars(one), "message": 0, "asctime": 0} == {**before, "message": 0, "asctime": 0}
         monkeypatch.setattr(AccessFormatter, "formatMessage", patch._uvicorn)
         assert ours == formatter.format(one)
+
+
+def green(text: Any) -> str:
+    return f"<{text}>"
+
+
+class Colored(AccessFormatter):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.level_name_colors = {logging.INFO: green}
+        self.status_code_colours = {2: green}
+
+
+class Below(AccessFormatter):
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        before = {**vars(record)}
+        line = super().formatMessage(record)
+        assert vars(record) == before
+        return f"{line} {record.args}"
+
+
+class Record(logging.LogRecord):
+    @property
+    def seen(self) -> str:
+        return f"seen {self.levelname}"
+
+
+class Reads(ColourizedFormatter):
+    def formatMessage(self, record: Any) -> str:
+        return str(record.seen)
+
+
+class Seen(AccessFormatter, Reads):
+    """uvicorn's method calls the next one, which is not uvicorn's here."""
+
+
+def test_colors_and_classes_of_ones_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    def both(formatter: AccessFormatter, one: logging.LogRecord) -> str:
+        found = []
+        for how in (patch._format, patch._uvicorn):
+            monkeypatch.setattr(AccessFormatter, "formatMessage", how)
+            found.append(formatter.formatMessage(one))
+        assert found[0] == found[1]
+        return found[0]
+
+    usual = AccessFormatter(USUAL, use_colors=True)
+    assert "<" not in both(usual, record())
+    monkeypatch.setitem(AccessFormatter.status_code_colours, 2, green)  # once a line was written
+    assert "<200 OK>" in both(usual, record())
+    assert "<INFO>" in both(Colored(USUAL, use_colors=True), record())
+    assert "'/a?b=" in both(Below(USUAL, use_colors=False), record())
+    own = Record("uvicorn.access", logging.INFO, "x.py", 1, "", record().args, None)
+    assert both(Seen(USUAL, use_colors=False), own) == "seen INFO"

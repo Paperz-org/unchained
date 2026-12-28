@@ -1,64 +1,42 @@
 """
-The line of the access log for each request, made in one go.
+The line of the access log for each request, written by uvicorn from records that are cheap to copy.
 
-uvicorn copies the record twice, and works out again the same few levels and statuses.
+uvicorn: `AccessFormatter.formatMessage` copies the record, then `ColourizedFormatter.formatMessage` copies the copy.
+
+Why change it: `copy.copy` takes an object apart to make another one, which is most of the time of a line.
+
+How: the record is copied once here, then uvicorn's own code is run on that copy, which gives itself when it is copied
+again. Its colors, its levels, and the formatters that inherit from it do what they do without this.
+
+What it changes: nothing in the lines. A record of another class than `logging.LogRecord` is left as it is.
 """
 
 import logging
-from functools import cache
-from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
-from uvicorn._ansi import style
 from uvicorn.logging import AccessFormatter
 
+from .own import replace
+
 _uvicorn: Any = AccessFormatter.formatMessage
-_USUAL = {
-    name: getattr(AccessFormatter, name)
-    for name in ("get_status_code", "color_level_name", "status_code_colours", "level_name_colors")
-}
 
 
-@cache
-def _is_usual(kind: Any) -> bool:
-    return all(getattr(kind, name) is usual for name, usual in _USUAL.items())
+class _Record(logging.LogRecord):
+    """A copy of a record that no one else has: it can be changed without another copy."""
+
+    def __init__(self, record: logging.LogRecord) -> None:
+        vars(self).update(vars(record))
+
+    def __copy__(self) -> Self:
+        return self
 
 
-@cache
-def _plain() -> dict[bool, Any]:
-    """A formatter with colors and one without, for what does not depend on the format."""
-    return {uses: AccessFormatter(use_colors=uses) for uses in (False, True)}
-
-
-@cache
-def _status(code: int, uses_colors: bool) -> str:
-    return str(_plain()[uses_colors].get_status_code(code))
-
-
-@cache
-def _level(name: str, number: int, uses_colors: bool) -> str:
-    shown = _plain()[uses_colors].color_level_name(name, number) if uses_colors else name
-    return f"{shown}:{' ' * (8 - len(name))}"
-
-
-def _format(self: Any, record: logging.LogRecord) -> str:
-    given: Any = record.args
-    usual: Any = _is_usual  # its argument is a class, which mypy finds not hashable
-    if not usual(type(self)) or "color_message" in vars(record):
-        return str(_uvicorn(self, record))
-    client, method, path, version, code = given
-    line, colors = f"{method} {path} HTTP/{version}", bool(self.use_colors)
-    values = {
-        **vars(record),
-        "client_addr": client,
-        "request_line": style(line, bold=True) if colors else line,
-        "status_code": _status(int(code), colors),
-        "levelprefix": _level(record.levelname, record.levelno, colors),
-    }
-    made: Any = SimpleNamespace(**values)
-    return logging.Formatter.formatMessage(self, made)
+def _format(self: Any, record: logging.LogRecord) -> Any:
+    """
+    `AccessFormatter.formatMessage`, on a record that was already copied: see the module.
+    """
+    return _uvicorn(self, _Record(record) if type(record) is logging.LogRecord else record)
 
 
 def apply() -> None:
-    formatter: Any = AccessFormatter
-    formatter.formatMessage = _format
+    replace(AccessFormatter, "formatMessage", _format, "uvicorn")
