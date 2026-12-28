@@ -10,7 +10,6 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from functools import partial
-from inspect import getattr_static
 from typing import Any
 
 import pytest
@@ -371,24 +370,24 @@ def test_ids_are_read_with_any_kind_of_key() -> None:
         same(*[lambda key=key: Book.objects.get(pk=key) for key in order])
 
 
-def test_a_class_is_read_while_another_thread_keeps_something_in_it() -> None:
-    class Base:
-        def one(self) -> None: ...
+@pytest.mark.parametrize(("owner", "name"), [(models.QuerySet, "filter"), (models.QuerySet, "_chain")])
+def test_a_tool_that_wraps_a_method_sees_each_call(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str) -> None:
+    calls = list[str]()
+    django = getattr(owner, name)
 
-        def two(self) -> None: ...
+    def wrapper(self: Any, *args: Any, **values: Any) -> Any:
+        calls.append(name)
+        return django(self, *args, **values)
 
-    class Kind(Base):
-        def three(self) -> None: ...
+    monkeypatch.setattr(owner, name, wrapper)
 
-    seen = list[Any]()
-    real = getattr_static
+    class Fresh(models.QuerySet[Any]):  # what is known of a class is worked out once
+        pass
 
-    def adding(kind: Any, name: str, *default: Any) -> Any:
-        seen.append(name)
-        setattr(Base, f"new_{len(seen)}", 1)
-        return real(kind, name, *default)
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(patch, "getattr_static", adding)
-        assert patch.keeps(Kind, Base)
-    assert seen == ["one", "two"]
+    counts = []
+    for _ in range(3):
+        calls.clear()
+        with pytest.raises(Author.DoesNotExist):
+            Fresh(Author).get(id=1)
+        counts.append(len(calls))
+    assert counts[0] and len({*counts}) == 1

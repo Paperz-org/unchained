@@ -28,7 +28,6 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext, suppress
 from functools import wraps
-from inspect import getattr_static
 from operator import attrgetter, is_
 from types import NoneType
 from typing import Any, NamedTuple
@@ -47,6 +46,7 @@ from django.db.models.sql.subqueries import InsertQuery
 from django.db.models.sql.where import AND, WhereNode
 
 from ..._keeping import UpToSize, with_its_class
+from ..own import is_own_class, keeps, replace
 
 _compiler: Any = SQLCompiler
 _inserter: Any = SQLInsertCompiler
@@ -607,15 +607,6 @@ class _Ready:
         return getattr(self.query, name)
 
 
-def keeps(kind: Any, base: Any, *others: str) -> bool:
-    """Whether a class runs the code of its base, but for the methods that are named. New names change nothing."""
-    return all(
-        getattr_static(kind, name, None) is value
-        for name, value in [*vars(base).items()]  # another thread may keep something in the class
-        if hasattr(value, "__get__") and name not in {"__dict__", "__weakref__", *others}
-    )
-
-
 #: What `get`, `first` and a prefetch never use.
 _WRITING = (
     *("create", "acreate", "update", "aupdate", "delete", "adelete", "_raw_delete", "_update", "_insert"),
@@ -641,6 +632,8 @@ def _read(self: Any, method: Any, args: tuple[Any, ...], named: dict[str, Any]) 
         if query.is_sliced or where.connector != AND or where.negated:
             return None
         compiler = query.get_compiler(using=db)
+        if not is_own_class(type(compiler)):  # its text is written here
+            return None
         # as when it runs: a compiler can write otherwise what is only for its driver
         with getattr(compiler, "compiling", nullcontext)():
             reader = _Reader(compiler)
@@ -910,11 +903,11 @@ def _forgetting(change: Any) -> Any:
 
 
 def apply() -> None:
-    _compiler.as_sql = _write
-    _inserter.as_sql = _insert
-    _query.add_q = _add_q
-    _queryset.get = _get
-    _queryset.first = _first
+    replace(_compiler, "as_sql", _write)
+    replace(_inserter, "as_sql", _insert)
+    replace(_query, "add_q", _add_q)
+    replace(_queryset, "get", _get)
+    replace(_queryset, "first", _first)
     options: Any = Options
     options._expire_cache = _forgetting(options._expire_cache)
     registry: Any = RegisterLookupMixin

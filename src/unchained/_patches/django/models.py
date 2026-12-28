@@ -31,6 +31,8 @@ from django.db.models.options import Options
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import post_init, pre_init
 
+from ..own import is_own, replace
+
 _init: Any = Model.__init__
 _from_db: Any = vars(Model)["from_db"].__func__
 #: the default of a field that says none, and can have no value
@@ -156,6 +158,8 @@ def _columns(kind: Any) -> list[str] | None:
         kind.__new__ is object.__new__
         and kind.__init__ is Model.__init__
         and vars(Model)["from_db"].__func__ is kind.from_db.__func__  # one's own may give deferred values
+        and is_own(Model.__init__)
+        and is_own(Model.from_db)
         and _is_plain(kind, names)
     )
     return names if usual else None
@@ -192,8 +196,8 @@ def _empty(state: Any) -> None:
 def apply() -> None:
     model: Any = Model
     from_db: Any = _new_from_db
-    model.from_db = classmethod(from_db)
-    model.__init__ = _new_init
+    replace(model, "from_db", classmethod(from_db))
+    replace(model, "__init__", _new_init)
     for owner, name in ((ModelBase, "__setattr__"), (ModelBase, "__delattr__"), (Options, "_expire_cache")):
         setattr(owner, name, _forgetting(getattr(owner, name)))
     state: Any = ModelState

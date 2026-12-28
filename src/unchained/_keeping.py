@@ -20,6 +20,10 @@ _KEPT = "__unchained_kept__"
 _forever: dict[Any, dict[Hashable, Any]] = {}
 
 
+class _TooLong(Exception):
+    pass
+
+
 def of_texts(count: int = 256, longest: int = 200) -> Callable[[Callable[P, T]], Callable[P, T]]:
     """
     For a function of texts that clients choose, as those of a header.
@@ -29,13 +33,23 @@ def of_texts(count: int = 256, longest: int = 200) -> Callable[[Callable[P, T]],
     """
 
     def keeping(function: Callable[P, T]) -> Callable[P, T]:
-        known: Any = lru_cache(count)(function)
+        def measured(*texts: P.args, **named: P.kwargs) -> T:
+            given: Any = *texts, *named.values()
+            if sum(map(len, given)) > longest:
+                raise _TooLong  # what raises is not kept
+            return function(*texts, **named)
+
+        known: Any = lru_cache(count)(measured)
 
         @wraps(function)
         def asked(*texts: P.args, **named: P.kwargs) -> T:
-            given: Any = texts
-            found: T = known(*texts, **named) if sum(map(len, given)) <= longest else function(*texts, **named)
-            return found
+            try:
+                found: T = known(*texts, **named)
+            except _TooLong:
+                pass
+            else:
+                return found
+            return function(*texts, **named)
 
         return asked
 

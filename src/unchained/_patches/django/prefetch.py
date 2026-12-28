@@ -22,7 +22,8 @@ from django.db.models.fields.related_descriptors import ReverseManyToOneDescript
 from django.db.models.manager import BaseManager
 
 from ..._keeping import with_its_class
-from .queries import is_usual, keeps
+from ..own import keeps, replace
+from .queries import is_usual
 
 _query: Any = query  # its stubs lack what is used here
 _django = _query.prefetch_one_level
@@ -223,4 +224,4 @@ def related(instance: Any, attribute: str) -> list[Any]:
 
 
 def apply() -> None:
-    _query.prefetch_one_level = _prefetch
+    replace(_query, "prefetch_one_level", _prefetch)

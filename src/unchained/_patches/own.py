@@ -9,6 +9,7 @@ is not has no end.
 
 from collections.abc import Callable
 from functools import cached_property, lru_cache
+from inspect import getattr_static
 from operator import attrgetter, is_
 from types import FunctionType, MethodType
 from typing import Any
@@ -60,6 +61,19 @@ def _is_own_class(kind: Any, libraries: tuple[str, ...]) -> bool:
         and all(is_own(one, *libraries) for one in vars(parent).values() if type(one) in (FunctionType, *_HOLDERS))
         for parent in kind.__mro__
         if parent is not object
+    )
+
+
+def keeps(kind: Any, base: Any, *others: str) -> bool:
+    """
+    Whether a class still runs the code of `base`, a class of a library, but for the methods that are named.
+
+    It may have more methods, as a queryset of a project does: what only uses those of `base` runs none of them.
+    """
+    return all(
+        getattr_static(kind, name, None) is value and is_own(value)
+        for name, value in [*vars(base).items()]  # another thread may keep something in the class
+        if hasattr(value, "__get__") and name not in {"__dict__", "__weakref__", *others}
     )
 
 

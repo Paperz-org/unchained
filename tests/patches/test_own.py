@@ -2,6 +2,7 @@
 
 import functools
 from importlib import import_module
+from inspect import getattr_static
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from django.urls import URLPattern
 from django.utils.functional import cached_property
 
 from unchained import _patches
+from unchained._patches import own
 from unchained._patches.own import Unchanged, is_own, is_own_class
 
 pytestmark = pytest.mark.patches
@@ -133,3 +135,27 @@ def test_what_holds_a_function() -> None:
     assert not is_own(Proxy(django))
     assert not is_own(Proxy(HttpResponse().close))
     assert not is_own(wrapper(django))
+
+
+def test_a_class_is_read_while_another_thread_keeps_something_in_it() -> None:
+    class Base:
+        def one(self) -> None: ...
+
+        def two(self) -> None: ...
+
+    class Kind(Base):
+        def three(self) -> None: ...
+
+    seen = list[Any]()
+    real = getattr_static
+
+    def adding(kind: Any, name: str, *default: Any) -> Any:
+        seen.append(name)
+        setattr(Base, f"new_{len(seen)}", 1)
+        return real(kind, name, *default)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(own, "getattr_static", adding)
+        patched.setattr(own, "is_own", lambda _: True)
+        assert own.keeps(Kind, Base)
+    assert seen == ["one", "two"]
