@@ -2,21 +2,24 @@
 
 import asyncio
 import hashlib
+import os
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from time import sleep
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import django
 import pytest
+from asgiref.sync import sync_to_async
 from django.contrib.auth import aauthenticate
 from django.contrib.auth import hashers as django_hashers
 from django.contrib.auth.hashers import MD5PasswordHasher, identify_hasher, make_password
 from django.contrib.auth.models import User
 
 from tests.servers import STUCK, probe, write
+from unchained._patches.django import passwords
 from unchained._patches.django.passwords import _acreate_user
 
 pytestmark = [pytest.mark.patches, pytest.mark.asyncio, pytest.mark.django_db(transaction=True)]
@@ -160,7 +163,74 @@ async def test_whenever_unchained_is_imported(tmp_path: Path, apps: list[str], o
     write(tmp_path, "")
     result = await asyncio.to_thread(probe, tmp_path, PROJECT.format(apps=apps, order=order))
     older = django.VERSION < (6, 1)
-    hashers_, backends = "django.contrib.auth.hashers", "django.contrib.auth.backends"
-    login = OURS if older else hashers_
-    expected = [login, login, OURS, OURS, OURS if older else backends]
+    backends = "django.contrib.auth.backends"
+    expected = [OURS, OURS, OURS, OURS, OURS if older else backends]
     assert result == (expected if apps else expected[:1])
+
+
+class Counting(Waiting):
+    """Tells how many hashes go on at once, and in which threads."""
+
+    algorithm = "counting"
+    lock = threading.Lock()
+    now = most = 0
+    names: ClassVar[set[str]] = set()
+
+    def encode(self, password: str, salt: str) -> Any:
+        kind = type(self)
+        with kind.lock:
+            kind.now += 1
+            kind.most = max(kind.most, kind.now)
+            kind.names.add(threading.current_thread().name.rpartition("_")[0])
+        try:
+            return super().encode(password, salt)
+        finally:
+            with kind.lock:
+                kind.now -= 1
+
+
+async def test_as_many_hashes_at_once_as_processors(settings: Any) -> None:
+    """Known or not, whoever asks waits for the same threads, and they are not those that others need."""
+    settings.PASSWORD_HASHERS = [f"{__name__}.Counting"]
+    await User.objects.acreate_user("ann", password="secret")
+    Counting.most, Counting.names = 0, set()
+    names = ["ann", "nobody"] * 40
+    found = await asyncio.gather(*(aauthenticate(username=name, password="secret") for name in names))
+    assert [bool(user) for user in found] == [name == "ann" for name in names]
+    assert Counting.names == {"unchained-hash"}
+    assert 0 < Counting.most <= passwords._threads()._max_workers <= (os.cpu_count() or 1)
+
+
+@pytest.mark.parametrize("why", ["unknown", "too old"])
+async def test_a_project_with_its_own_set_password(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    """It may ask the database, which is for the thread of the request alone."""
+    await User.objects.acreate(username="ann", password=make_password("secret", hasher="md5"))
+    seen, plain = [], User.set_password
+
+    def set_password(self: Any, raw_password: Any) -> None:
+        seen.append((threading.get_ident(), User.objects.count()))
+        plain(self, raw_password)
+
+    monkeypatch.setattr(User, "set_password", set_password)
+    found = await aauthenticate(username="ann" if why == "too old" else "nobody", password="secret")
+    assert bool(found) is (why == "too old")
+    assert seen == [(await sync_to_async(threading.get_ident)(), 1)]
+
+
+async def test_a_manager_that_makes_users_in_its_own_way(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Any = type(User.objects)
+    seen, plain = [], manager._create_user_object
+
+    def create(self: Any, username: Any, email: Any, password: Any, **fields: Any) -> Any:
+        seen.append((password, User.objects.count()))
+        return plain(self, username, email, password, **fields)
+
+    monkeypatch.setattr(manager, "_create_user_object", create)
+    user = await User.objects.acreate_user("ann", password="secret")
+    assert seen == [("secret", 0)]
+    assert await user.acheck_password("secret")
+
+
+async def test_no_password() -> None:
+    user = await User.objects.acreate_user("ann")
+    assert not user.has_usable_password()

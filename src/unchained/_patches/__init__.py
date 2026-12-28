@@ -92,9 +92,11 @@ OPTIONAL = (
     ),
     Patch(
         "django.passwords",
-        ("django.contrib.auth.apps.AuthConfig.ready",),  # which replaces what needs the models
+        (
+            "django.contrib.auth.apps.AuthConfig.ready",  # which replaces what needs the models
+            "django.contrib.auth.hashers.acheck_password",
+        ),
         "Hashing a password takes a large part of a second, during which no other request of the server goes on.",
-        older=("django.contrib.auth.hashers.acheck_password",),
     ),
     Patch(
         "asgiref",
