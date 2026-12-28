@@ -1,5 +1,5 @@
-name: 'Run MyPy Type Checker'
-description: 'Sets up environment and runs mypy.'
+name: 'Run the type checkers'
+description: 'Sets up environment and runs mypy, pyright and ty.'
 runs:
   using: "composite"
   steps:
@@ -9,3 +9,11 @@ runs:
     - name: Check types with MyPy
       shell: bash
       run: uv run mypy
+
+    - name: Check types with Pyright
+      shell: bash
+      run: uv run pyright
+
+    - name: Check types with ty
+      shell: bash
+      run: uv run ty check src examples

@@ -1,6 +1,7 @@
-class UnchainedBaseException(Exception):
-    pass
+"""What to raise for an error response."""
 
+from ninja.errors import HttpError, ValidationError
 
-class UnchainedError(UnchainedBaseException):
-    pass
+HTTPError = HttpError
+
+__all__ = ["HTTPError", "HttpError", "ValidationError"]

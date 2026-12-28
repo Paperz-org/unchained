@@ -1,62 +1,50 @@
-from typing import Callable
-from contextlib import AsyncExitStack
-import inspect
-from django.core.handlers.asgi import ASGIHandler
+"""What lives as long as the server: the ASGI lifespan protocol, which Django leaves out."""
+
+import gc
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, MutableMapping
+from traceback import format_exc
+from typing import Any
+
+from .injection import as_async_context
+
+Message = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Message, Receive, Send], Awaitable[None]]
+
+#: Starts before the `yield`, stops after it.
+LifespanFunction = Callable[..., AsyncGenerator[None] | Generator[None]]
+
+
+def _nothing() -> Generator[None]:
+    yield
 
 
 class Lifespan:
-    def __init__(self, unchained_app, django_app: ASGIHandler, user_func: Callable | None = None):
-        self.unchained_app = unchained_app
-        self.django_app = django_app
-        self.user_func = user_func
-        self.exit_stack = AsyncExitStack()
+    """An ASGI application, started and stopped by a lifespan function."""
 
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "lifespan" and self.user_func:
-            try:
-                while True:
-                    message = await receive()
-                    if message["type"] == "lifespan.startup":
-                        # Create the context manager with the lifespan parameter (app or None)
-                        cm = self.user_func(**self._lifespan_parameter())
+    def __init__(self, app: ASGIApp, function: LifespanFunction | None = None) -> None:
+        self.app = app
+        self.function = function or _nothing
 
-                        await self.exit_stack.enter_async_context(cm)
-                        await send({"type": "lifespan.startup.complete"})
+    async def __call__(self, scope: Message, receive: Receive, send: Send) -> None:
+        if scope["type"] != "lifespan":
+            return await self.app(scope, receive, send)
 
-                    elif message["type"] == "lifespan.shutdown":
-                        # Exit all context managers
-                        await self.exit_stack.aclose()
-                        await send({"type": "lifespan.shutdown.complete"})
-                        break
-            except Exception as e:
-                # Handle errors during startup/shutdown
-                if message["type"] == "lifespan.startup":
-                    await send({"type": "lifespan.startup.failed", "message": str(e)})
-                else:
-                    await send({"type": "lifespan.shutdown.failed", "message": str(e)})
+        phase = "startup"
+        await receive()
+        try:
+            async with as_async_context(self.function, {}):
+                # what lives as long as the server is not garbage: no need to look at it again and again
+                gc.collect()
+                gc.freeze()
+                try:
+                    await send({"type": "lifespan.startup.complete"})
+                    phase = "shutdown"
+                    await receive()
+                finally:
+                    gc.unfreeze()
+        except Exception:  # noqa: BLE001 - the server reports it
+            await send({"type": f"lifespan.{phase}.failed", "message": format_exc()})
         else:
-            await self.django_app(scope, receive, send)
-
-    def _lifespan_parameter(self):
-        """
-        Check if the lifespan function has a parameter and if it is a Unchained app.
-        If it is, return the parameter name and annotation.
-        If it is not, return an empty dictionary.
-
-        So we can use this syntax: user_func(**self._lifespan_parameter())
-        """
-        from unchained.unchained import Unchained
-
-        signature = inspect.signature(self.user_func)
-        signature_length = len(signature.parameters)
-
-        if signature_length > 1:
-            raise ValueError("Lifespan function must have exactly one or no parameters")
-
-        if signature_length == 0:
-            return {}
-
-        for param in signature.parameters.values():
-            if param.annotation and not issubclass(param.annotation, Unchained):
-                raise ValueError("The only parameter of the lifespan function must be a Unchained app")
-            return {param.name: self.unchained_app}
+            await send({"type": "lifespan.shutdown.complete"})
