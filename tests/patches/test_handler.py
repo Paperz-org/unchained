@@ -559,3 +559,109 @@ def test_a_request_leaves_nothing_behind(folder: Path) -> None:
     assert ours == django
     assert ours_own == django_own
     assert "own" in ours_own[0] and ours[1:] == [None, True, 0]
+
+
+LEAVE = f"""{ASK}
+    from asgiref.sync import SyncToAsync
+    from django.core.signals import request_finished
+    from django.db import close_old_connections, connections, reset_queries
+    from django.db.backends.signals import connection_created
+    trips, opened, call = [], [], SyncToAsync.__call__
+    connection_created.connect(lambda connection, **_: opened.append(connection), weak=False)
+
+    async def counted(self, *args, **kwargs):
+        trips.append(1)
+        return await call(self, *args, **kwargs)
+
+    async def leave(handler, path):
+        \"\"\"Ask, and go once the view waits.\"\"\"
+        sent, body = [], [{{"type": "http.request", "body": b""}}]
+
+        async def receive():
+            if body:
+                return body.pop()
+            await main.waits.everyone.wait()
+            return {{"type": "http.disconnect"}}
+
+        async def send(message):
+            sent.append(message)
+
+        await handler({{
+            "type": "http", "method": "GET", "path": path, "raw_path": path.encode(), "query_string": b"",
+            "headers": [(b"host", b"localhost")], "http_version": "1.1", "scheme": "http",
+        }}, receive, send)
+        return len(sent)
+
+    async def all_leave(handler, path, count):
+        main.waits.everyone, main.waits.count, main.waits.left = asyncio.Event(), count, 0
+        return sum(await asyncio.gather(*(leave(handler, path) for _ in range(count))))
+
+    SyncToAsync.__call__ = counted
+"""
+
+WAITS = """
+    import asyncio
+
+    async def waits() -> None:
+        waits.count -= 1
+        if not waits.count:
+            waits.everyone.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            waits.left += 1
+
+    app.get("/waits")(waits)
+
+    @app.get("/opens")
+    async def opens() -> None:
+        await Group.objects.acount()
+        await waits()
+"""
+
+
+@pytest.fixture
+def left(tmp_path: Path) -> Path:
+    write(tmp_path, MAIN.replace("**OPTIONS", "ALLOWED_HOSTS=['localhost']") + WAITS)
+    ok(UNCHAINED, "manage", "migrate", cwd=tmp_path)
+    return tmp_path
+
+
+def test_clients_that_leave_at_once_take_no_thread(left: Path) -> None:
+    script = f"""{LEAVE}
+    result = [asyncio.run(all_leave(Handler(), "/api/waits", 100)), main.waits.left, len(trips)]
+    """
+    assert probe(left, script, PYTHONWARNINGS="ignore") == [0, 100, 0]
+
+
+def test_a_client_that_leaves_leaves_no_connection(left: Path) -> None:
+    script = f"""{LEAVE}
+    sent = asyncio.run(all_leave(Handler(), "/api/opens", 10))
+    result = [sent, len(opened) > 0, [wrapper.connection is not None for wrapper in opened].count(True)]
+    """
+    assert probe(left, script, PYTHONWARNINGS="ignore") == [0, True, 0]
+
+
+def test_a_client_that_leaves_leaves_nothing_behind(left: Path) -> None:
+    script = f"""{LEAVE}
+    from django.core.cache import caches
+    from django.urls import get_urlconf, set_urlconf
+    closed, heard, seen = [], [], []
+
+    def finished(**_):
+        heard.append(1)
+
+    async def one(handler):
+        set_urlconf("elsewhere")
+        caches["default"].close = lambda **_: closed.append(1)
+        main.waits.everyone, main.waits.count, main.waits.left = asyncio.Event(), 1, 0
+        await leave(handler, "/api/waits")
+        seen.append(get_urlconf())
+
+    asyncio.run(one(Handler()))
+    without = len(closed)
+    request_finished.connect(finished)
+    asyncio.run(one(Handler()))
+    result = [without, seen[0], len(heard)]
+    """
+    assert probe(left, script, PYTHONWARNINGS="ignore") == [1, None, 1]

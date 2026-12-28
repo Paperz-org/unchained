@@ -51,11 +51,11 @@ def _is_clean() -> bool:
     return thread is not None and thread.is_clean()
 
 
-def _opened_nothing(response: Any) -> bool:
-    """Whether closing a response has no connection to close, which would need a thread."""
+def _opened_nothing(sender: Any) -> bool:
+    """Whether the end of a request has no connection to close, which would need a thread."""
     return (
-        len(response._resource_closers) <= 1  # the request; more are files
-        and _only_cleans(signals.request_finished, response._handler_class)
+        _is_clean()
+        and _only_cleans(signals.request_finished, sender)
         # one never opened may be there since the app was loaded, by a server whose loop was already running
         and all(connection.connection is None for connection in connections.all(initialized_only=True))
     )
@@ -151,22 +151,28 @@ class Handler(ASGIHandler):
                 if len(errors.exceptions) == 1:
                     raise errors.exceptions[0]  # noqa: B904 - as Django does
                 raise
-            if response is None:
-                await signals.request_finished.asend(sender=type(self))
-            else:
+            if response is not None:
                 await self._close(response)
+            elif _opened_nothing(type(self)):
+                self._finish()
+            else:
+                await signals.request_finished.asend(sender=type(self))
 
     async def _close(self, response: Any) -> None:
-        if not (_is_clean() and _opened_nothing(response)):
+        # the first to close is the request; more are files
+        if len(response._resource_closers) > 1 or not _opened_nothing(response._handler_class):
             await sync_to_async(response.close)()
         elif type(response).close is not HttpResponseBase.close:
             response.close()
         else:
-            # the same without the signal, whose receivers are known and have no connection to close
             for close in response._resource_closers:
                 with suppress(Exception):
                     close()
             response._resource_closers.clear()
             response.closed = True
-            close_caches()
-            base.reset_urlconf(type(self))
+            self._finish()
+
+    def _finish(self) -> None:
+        """What the signal does, when its receivers are known and have no connection to close."""
+        close_caches()
+        base.reset_urlconf(type(self))
